@@ -345,6 +345,19 @@ config.MAX_OBJECT_PART_SIZE = 64 * 1024 * 1024;
 
 config.IO_CHUNK_READ_CACHE_SIZE = 256 * 1024 * 1024;
 
+// PERF TEST ONLY - bypass the agent RPC in MapClient.read_block (src/sdk/map_client.js).
+// '' = off (normal path)
+// 'memo' = keep each block reply in endpoint memory after the first RPC read (no network, no agent)
+// 'local' = read the block in-process from agent storage mounted in the endpoint (no network, no RPC)
+config.IO_READ_BLOCK_TEST_MODE = '';
+// 'memo' mode: max bytes of block replies kept in memory (LRU)
+config.IO_READ_BLOCK_TEST_MEMO_SIZE = 8 * 1024 * 1024 * 1024;
+// 'local' mode: comma separated agent storage roots (each one holds a blocks_tree dir).
+// A block's node is mapped to a root on first read by finding the block file.
+config.IO_READ_BLOCK_TEST_LOCAL_ROOTS = '';
+// log the test mode counters every N ms (0 = never)
+config.IO_READ_BLOCK_TEST_LOG_INTERVAL = 30 * 1000;
+
 config.ALLOCATE_RETRY_DELAY_MS = 500;
 
 config.IO_WRITE_BLOCK_RETRIES = 5;

@@ -3,6 +3,7 @@
 
 /** @typedef {typeof import('./nb')} nb */
 
+const fs = require('fs');
 const util = require('util');
 const crypto = require('crypto');
 const assert = require('assert');
@@ -63,6 +64,119 @@ const chunk_read_cache = new LRUCache({
         return load_chunk();
     },
 });
+
+///////////////////////////////////////////////////////////////
+// PERF TEST ONLY - config.IO_READ_BLOCK_TEST_MODE (config.js) //
+///////////////////////////////////////////////////////////////
+
+const test_stats = { calls: 0, rpc_reads: 0, local_reads: 0, bytes: 0, errors: 0 };
+let test_stats_timer;
+/** @type {LRUCache} */
+let test_memo_cache;
+/** @type {Array<import('../agent/block_store_services/block_store_fs').BlockStoreFs>} */
+let test_local_stores;
+/** @type {Map<string, Promise<import('../agent/block_store_services/block_store_fs').BlockStoreFs>>} */
+const test_local_store_by_node = new Map();
+
+/**
+ * Same reply shape as the block_store.read_block RPC: { block_md, [RPC_BUFFERS]: { data } }.
+ * Keeps the caller's semaphores, so the in-flight limits stay the same as the RPC path.
+ * @param {nb.Block} block
+ * @param {nb.BlockMD} block_md
+ * @param {() => Promise<any>} rpc_read
+ */
+async function read_block_test_mode(block, block_md, rpc_read) {
+    const mode = config.IO_READ_BLOCK_TEST_MODE;
+    test_stats.calls += 1;
+    if (!test_stats_timer && config.IO_READ_BLOCK_TEST_LOG_INTERVAL > 0) {
+        test_stats_timer = setInterval(
+            () => dbg.log0('IO_READ_BLOCK_TEST_MODE', mode, test_stats),
+            config.IO_READ_BLOCK_TEST_LOG_INTERVAL
+        );
+        test_stats_timer.unref();
+    }
+    try {
+        let res;
+        if (mode === 'memo') {
+            res = await read_block_test_memo(block_md, rpc_read);
+        } else if (mode === 'local') {
+            res = await read_block_test_local(block, block_md);
+        } else {
+            throw new Error(`IO_READ_BLOCK_TEST_MODE: unknown mode ${mode}`);
+        }
+        test_stats.bytes += res[RPC_BUFFERS].data.length;
+        return res;
+    } catch (err) {
+        test_stats.errors += 1;
+        throw err;
+    }
+}
+
+/**
+ * The first read of a block goes over RPC, the next ones return the same reply from memory.
+ * Sharing the buffer is safe: the native decoder decrypts/uncompresses into new buffers.
+ * @param {nb.BlockMD} block_md
+ * @param {() => Promise<any>} rpc_read
+ */
+async function read_block_test_memo(block_md, rpc_read) {
+    if (!test_memo_cache) {
+        test_memo_cache = new LRUCache({
+            name: 'ReadBlockTestMemo',
+            max_usage: config.IO_READ_BLOCK_TEST_MEMO_SIZE,
+            make_key: params => params.id,
+            item_usage: res => res[RPC_BUFFERS].data.length,
+            load: async params => {
+                test_stats.rpc_reads += 1;
+                return params.rpc_read();
+            },
+        });
+    }
+    return test_memo_cache.get_with_cache({ id: String(block_md.id), rpc_read });
+}
+
+/**
+ * Reads the block in-process with the agent's own BlockStoreFs code (agent block cache + verify included).
+ * @param {nb.Block} block
+ * @param {nb.BlockMD} block_md
+ */
+async function read_block_test_local(block, block_md) {
+    const node_id = String(block.node_id);
+    let store_promise = test_local_store_by_node.get(node_id);
+    if (!store_promise) {
+        store_promise = find_test_local_store(node_id, block_md);
+        test_local_store_by_node.set(node_id, store_promise);
+        store_promise.catch(() => test_local_store_by_node.delete(node_id));
+    }
+    const store = await store_promise;
+    test_stats.local_reads += 1;
+    return store.read_block({ rpc_params: { block_md } });
+}
+
+/**
+ * Maps a node to the mounted storage root that holds its block files.
+ * @param {string} node_id
+ * @param {nb.BlockMD} block_md
+ */
+async function find_test_local_store(node_id, block_md) {
+    if (!test_local_stores) {
+        const { BlockStoreFs } = require('../agent/block_store_services/block_store_fs');
+        test_local_stores = config.IO_READ_BLOCK_TEST_LOCAL_ROOTS.split(',')
+            .map(root_path => root_path.trim())
+            .filter(Boolean)
+            .map(root_path => new BlockStoreFs({ node_name: `test-local:${root_path}`, root_path }));
+    }
+    for (const store of test_local_stores) {
+        try {
+            await fs.promises.stat(store._get_block_data_path(block_md.id));
+            dbg.log0('IO_READ_BLOCK_TEST_MODE local: node', node_id, '-> root', store.root_path);
+            return store;
+        } catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+        }
+    }
+    throw new Error(`IO_READ_BLOCK_TEST_MODE local: block ${block_md.id} of node ${node_id} ` +
+        `not found under IO_READ_BLOCK_TEST_LOCAL_ROOTS=${config.IO_READ_BLOCK_TEST_LOCAL_ROOTS}`);
+}
 
 
 /**
@@ -548,13 +662,16 @@ class MapClient {
                 if (!block.address) throw new Error('No block address for node ' + block.node);
                 this._error_injection_on_read();
 
-                const res = await block_store_client.read_block(this.rpc_client, {
+                const rpc_read = () => block_store_client.read_block(this.rpc_client, {
                     block_md,
                 }, {
                     address: block.address,
                     timeout: config.IO_READ_BLOCK_TIMEOUT,
                     auth_token: null // ignore the client options when talking to agents
                 });
+                const res = config.IO_READ_BLOCK_TEST_MODE ?
+                    await read_block_test_mode(block, block_md, rpc_read) :
+                    await rpc_read();
 
                 /** @type {Buffer} */
                 const data = res[RPC_BUFFERS].data;
