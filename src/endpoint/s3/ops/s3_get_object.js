@@ -131,6 +131,7 @@ async function get_object(req, res) {
         end: params.end,
         content_length: req.headers['content-length'],
     });
+    if (config.IO_DECODE_OUTPUT_WRITER || config.DECODE_OUTPUT_POOL) params.bench_decode_output_writer = true;
     const read_stream = await req.object_sdk.read_object_stream(params, res);
     if (read_stream) {
         // if read_stream supports closing, then we handle abort cases such as http disconnection

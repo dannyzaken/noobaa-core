@@ -12,6 +12,9 @@ const buffer_utils = require('../util/buffer_utils');
 const js_utils = require('../util/js_utils');
 
 const RPC_BUFFERS = Symbol('RPC_BUFFERS');
+const RPC_BUFFERS_IOV = Symbol.for('nb_rpc_buffers_iov'); // PERF TEST ONLY
+const config = require('../../config'); // PERF TEST ONLY (read lazily: config may still be loading here)
+const rpc_iov_enabled = () => config.RPC_IOV_BUFFERS === true; // PERF TEST ONLY
 
 /**
  *
@@ -160,9 +163,37 @@ class RpcRequest {
             this.reply = msg.body.reply;
             if (msg.body.buffers) {
                 const buffers = {};
-                _.forEach(msg.body.buffers, a => {
-                    buffers[a.name] = buffer_utils.extract_join(msg.buffers, a.len);
-                });
+                if (rpc_iov_enabled()) {
+                    // PERF TEST ONLY (CONFIG_JS_RPC_IOV_BUFFERS=true): keep the received slices and join lazily,
+                    // so a consumer that accepts an array of buffers (the chunk decoder) avoids the 4 MB copy.
+                    // Generic callers that read buffers[name] still get a joined Buffer via the getter.
+                    const iovs = {};
+                    _.forEach(msg.body.buffers, a => {
+                        const iov = buffer_utils.extract(msg.buffers, a.len);
+                        iovs[a.name] = iov;
+                        Object.defineProperty(buffers, a.name, {
+                            enumerable: true,
+                            configurable: true,
+                            get() {
+                                const joined = buffer_utils.join(iov, a.len);
+                                Object.defineProperty(buffers, a.name, {
+                                    value: joined, enumerable: true, writable: true, configurable: true,
+                                });
+                                return joined;
+                            },
+                            set(v) {
+                                Object.defineProperty(buffers, a.name, {
+                                    value: v, enumerable: true, writable: true, configurable: true,
+                                });
+                            },
+                        });
+                    });
+                    buffers[RPC_BUFFERS_IOV] = iovs;
+                } else {
+                    _.forEach(msg.body.buffers, a => {
+                        buffers[a.name] = buffer_utils.extract_join(msg.buffers, a.len);
+                    });
+                }
                 this.reply[RPC_BUFFERS] = buffers;
             }
             this._response_defer.resolve(this.reply);

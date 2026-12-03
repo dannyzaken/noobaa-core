@@ -323,6 +323,26 @@ config.MAX_OBJECT_PART_SIZE = 64 * 1024 * 1024;
 
 config.IO_CHUNK_READ_CACHE_SIZE = 256 * 1024 * 1024;
 
+// PERF TEST ONLY (RHSTOR-9608 CPU prototypes) — all default off / stock behavior.
+// #1: keep read_block RPC reply slices (lazy join) so the chunk decoder can take an IOV.
+config.RPC_IOV_BUFFERS = false;
+// #1: plaintext N2N TCP net.connect({onread}) into a bounded FrameStream receive pool.
+// Requires N2N TLS off on the connecting side (Node ignores onread under TLS wrap).
+config.N2N_ONREAD_POOL = false;
+// #1/#5 helper: N2N ICE tcp_tls default (true = stock). Set false for onread pool arms.
+config.N2N_TCP_TLS = true;
+// #3: native decoder writes plaintext into a JS-owned pooled Buffer (encrypted snappy, 1 data frag, no EC).
+// Name matches campaign plan.md (`CONFIG_JS_DECODE_OUTPUT_POOL`).
+config.DECODE_OUTPUT_POOL = false;
+// PERF TEST ONLY: use the same HTTP writer in pooled and unpooled comparison arms.
+config.IO_DECODE_OUTPUT_WRITER = false;
+config.GC_STATS = false;
+config.IO_POOL_POISON = false;
+// #3 A/B: skip MapClient chunk_read_cache so both arms share the same cache policy when measuring
+// decode-output pooling (LRU would otherwise pin decoded Buffers and block reuse).
+// Plan: set true on every measured arm (P/A/B).
+config.IO_CHUNK_READ_CACHE_BYPASS = false;
+
 config.ALLOCATE_RETRY_DELAY_MS = 500;
 
 config.IO_WRITE_BLOCK_RETRIES = 5;

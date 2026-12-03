@@ -97,6 +97,9 @@ nb_chunk_init(struct NB_Coder_Chunk* chunk)
     chunk->lrc_group = 0;
     chunk->lrc_frags = 0;
     chunk->frags_count = 0;
+    chunk->decode_output = 0;
+    chunk->decode_output_len = 0;
+    chunk->decode_output_used = false;
 }
 
 void
@@ -646,7 +649,34 @@ _nb_decode(struct NB_Coder_Chunk* chunk)
 
     nb_bufs_truncate(&chunk->data, decrypted_size);
 
-    if (chunk->compress_type[0]) {
+    // PERF TEST ONLY (#3): narrow path — encrypted snappy, 1 data frag, no EC/LRC, JS-owned output.
+    // Decrypt still uses a native scratch alloc; final plaintext goes into decode_output (no second malloc
+    // and no napi_create_external_buffer). Unsuitable chunks keep the stock path below.
+    const bool use_decode_output =
+        chunk->decode_output &&
+        chunk->decode_output_len >= chunk->size &&
+        evp_cipher &&
+        chunk->compress_type[0] &&
+        strcmp(chunk->compress_type, "snappy") == 0 &&
+        chunk->data_frags == 1 &&
+        chunk->parity_frags == 0 &&
+        chunk->lrc_frags == 0;
+
+    if (use_decode_output) {
+        if (nb_snappy_uncompress_into(
+                &chunk->data,
+                chunk->decode_output,
+                chunk->decode_output_len,
+                chunk->size,
+                &chunk->errors)) {
+            return;
+        }
+        // Replace compressed/decrypt scratch with a shared view of the JS buffer (no free of JS memory).
+        nb_bufs_free(&chunk->data);
+        nb_bufs_init(&chunk->data);
+        nb_bufs_push_shared(&chunk->data, chunk->decode_output, chunk->size);
+        chunk->decode_output_used = true;
+    } else if (chunk->compress_type[0]) {
         if (strcmp(chunk->compress_type, "snappy") == 0) {
             nb_snappy_uncompress(&chunk->data, &chunk->errors);
         } else if (strcmp(chunk->compress_type, "zlib") == 0) {
@@ -669,6 +699,8 @@ _nb_decode(struct NB_Coder_Chunk* chunk)
     if (evp_md) {
         if (!_nb_digest_match(evp_md, &chunk->data, &chunk->digest)) {
             nb_chunk_error(chunk, "Chunk Decoder: chunk digest mismatch %s", chunk->digest_type);
+            // Do not publish a failed decode_output as success
+            chunk->decode_output_used = false;
         }
     }
 }

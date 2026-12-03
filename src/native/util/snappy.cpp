@@ -199,4 +199,47 @@ nb_snappy_uncompress(struct NB_Bufs* bufs, struct NB_Bufs* errors)
     *bufs = out;
     return 0;
 }
+
+int
+nb_snappy_uncompress_into(
+    struct NB_Bufs* compressed,
+    uint8_t* out,
+    int out_capacity,
+    int expected_len,
+    struct NB_Bufs* errors)
+{
+    if (!out || out_capacity < expected_len || expected_len < 0) {
+        nb_bufs_push_printf(
+            errors,
+            256,
+            "nb_snappy_uncompress_into: bad output capacity %i expected %i",
+            out_capacity,
+            expected_len);
+        return -1;
+    }
+
+    BufsSource probe(compressed);
+    uint32_t ulen = 0;
+    if (!snappy::GetUncompressedLength(&probe, &ulen)) {
+        nb_bufs_push_printf(errors, 256, "nb_snappy_uncompress_into: GetUncompressedLength failed");
+        return -1;
+    }
+    if (ulen != (uint32_t)expected_len) {
+        nb_bufs_push_printf(
+            errors,
+            256,
+            "nb_snappy_uncompress_into: length mismatch snappy %u expected %i",
+            ulen,
+            expected_len);
+        return -1;
+    }
+
+    BufsSource source(compressed);
+    if (!snappy::RawUncompress(&source, (char*)out)) {
+        nb_bufs_push_printf(errors, 256, "nb_snappy_uncompress_into: RawUncompress failed");
+        return -1;
+    }
+
+    return 0;
+}
 }

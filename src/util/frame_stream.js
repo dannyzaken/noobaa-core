@@ -3,10 +3,68 @@
 
 const _ = require('lodash');
 const buffer_utils = require('./buffer_utils');
+const nb_config = require('../../config');
 
 const DEFAULT_MSG_MAGIC = "FramStrm";
 const DEFAULT_MAX_MSG_LEN = 64 * 1024 * 1024;
 const MAX_SEQ = 256 * 256; // 16 bit
+
+// PERF TEST ONLY (CONFIG_JS_N2N_ONREAD_POOL=true): receive-buffer pool for onread mode.
+// Buffers >= POOL_MIN come from per-1MiB size classes; release() puts one back only if it
+// came from the pool and has not already been released. A buffer that is never released is
+// simply collected by GC, so a missed release cannot leak the free list.
+const ONREAD_PENDING = Symbol('onread_pending');
+const ONREAD_MARK = Symbol('onread_mark'); // set on a socket created with onread_options()
+const POOL_MIN = 256 * 1024;
+const POOL_CLASS = 1024 * 1024;
+const POOL_MAX_FREE_PER_CLASS = 64;
+const POOL_MAX_FREE_BYTES = 256 * 1024 * 1024;
+const pool_free = new Map(); // class size -> ArrayBuffer[]
+const pool_out = new WeakSet(); // pooled ArrayBuffers currently checked out (release only these, once)
+const pool_stats = { get: 0, reuse: 0, alloc: 0, small: 0, release: 0, dropped: 0, free_bytes: 0 };
+const pool = {
+    stats: pool_stats,
+    /** @param {number} len */
+    get(len) {
+        pool_stats.get += 1;
+        if (len < POOL_MIN) {
+            pool_stats.small += 1;
+            return Buffer.allocUnsafe(len);
+        }
+        const size = Math.ceil(len / POOL_CLASS) * POOL_CLASS;
+        const list = pool_free.get(size);
+        let ab;
+        if (list && list.length) {
+            pool_stats.reuse += 1;
+            ab = list.pop();
+            pool_stats.free_bytes -= ab.byteLength;
+        } else {
+            pool_stats.alloc += 1;
+            ab = Buffer.allocUnsafeSlow(size).buffer;
+        }
+        pool_out.add(ab);
+        return Buffer.from(ab);
+    },
+    /** @param {Buffer} buf any view of a pooled buffer */
+    release(buf) {
+        const ab = buf && buf.buffer;
+        if (!ab || !pool_out.has(ab)) return;
+        pool_out.delete(ab);
+        pool_stats.release += 1;
+        let list = pool_free.get(ab.byteLength);
+        if (!list) {
+            list = [];
+            pool_free.set(ab.byteLength, list);
+        }
+        if (list.length < POOL_MAX_FREE_PER_CLASS && pool_stats.free_bytes + ab.byteLength <= POOL_MAX_FREE_BYTES) {
+            if (nb_config.IO_POOL_POISON) Buffer.from(ab).fill(0xdb);
+            list.push(ab);
+            pool_stats.free_bytes += ab.byteLength;
+        } else {
+            pool_stats.dropped += 1;
+        }
+    },
+};
 
 /**
  * message framing for byte streams
@@ -33,7 +91,121 @@ class FrameStream {
         this._header_len = this._magic_len + 8;
         this._buffers = [];
         this._buffers_length = 0;
-        stream.on('data', data => this._on_data(data));
+        if (stream[ONREAD_MARK]) {
+            // PERF TEST ONLY: the socket was created with onread_options(), so there are no 'data' events.
+            // the kernel reads straight into this._read_target() (header buffer, then the pooled message buffer).
+            this._onread = true;
+            this._hdr = Buffer.allocUnsafe(this._header_len);
+            this._hdr_pos = 0;
+            this._msg = null;
+            this._msg_pos = 0;
+            this._msg_len = 0;
+            this._msg_type = 0;
+            const pending = stream[ONREAD_PENDING] || [];
+            stream[ONREAD_PENDING] = null;
+            for (const b of pending) this._on_data_copy(b);
+        } else {
+            stream.on('data', data => this._on_data(data));
+        }
+    }
+
+    /**
+     * PERF TEST ONLY (CONFIG_JS_N2N_ONREAD_POOL=true, plain TCP only).
+     * net.connect() options that make the socket read directly into the frame stream buffers.
+     * Each read is bounded to the rest of the current header or message, so a read never crosses a frame.
+     * @param {() => any} get_stream returns the socket (once created)
+     */
+    static onread_options(get_stream) {
+        const scratch = Buffer.allocUnsafe(64 * 1024);
+        const fs_of = () => {
+            const s = get_stream();
+            return s && s.frame_stream && s.frame_stream._onread ? s.frame_stream : null;
+        };
+        // the buffer handed to the next read: a frame target (zero copy) or the scratch buffer.
+        // Node asks for the first buffer when the socket is created (before the frame stream exists),
+        // so data can also land in scratch - then it goes through the copy path.
+        let last = null;
+        return {
+            buffer: () => {
+                const fs = fs_of();
+                last = fs ? fs._read_target() : scratch;
+                return last;
+            },
+            callback: (nread, buf) => {
+                const s = get_stream();
+                const fs = fs_of();
+                if (fs && buf === last && buf !== scratch) {
+                    fs._on_read(nread, buf);
+                } else if (fs) {
+                    fs._on_data_copy(buf.subarray(0, nread));
+                } else if (s) {
+                    // data before the frame stream exists (should not happen): keep a copy for the constructor
+                    s[ONREAD_PENDING] = s[ONREAD_PENDING] || [];
+                    s[ONREAD_PENDING].push(Buffer.from(buf.subarray(0, nread)));
+                }
+            },
+        };
+    }
+
+    _read_target() {
+        if (this._msg) return this._msg.subarray(this._msg_pos, this._msg_len);
+        return this._hdr.subarray(this._hdr_pos);
+    }
+
+    // copy path for data that arrived before the frame stream was attached, or via scratch
+    _on_data_copy(data) {
+        let pos = 0;
+        while (pos < data.length) {
+            const target = this._read_target();
+            const n = Math.min(target.length, data.length - pos);
+            data.copy(target, 0, pos, pos + n);
+            pos += n;
+            this._on_read(n, target);
+        }
+    }
+
+    _on_read(nread, buf) {
+        if (this._msg) {
+            this._msg_pos += nread;
+            if (this._msg_pos < this._msg_len) return;
+            const msg = this._msg;
+            this._msg = null;
+            // odd-sized payloads: hand a precise subarray (msg may be a larger pooled class buffer)
+            this.msg_handler([msg.subarray(0, this._msg_len)], this._msg_type);
+            return;
+        }
+        this._hdr_pos += nread;
+        if (this._hdr_pos < this._header_len) return;
+        this._hdr_pos = 0;
+        const hdr = this._hdr;
+        const magic = hdr.toString('latin1', 0, this._magic_len);
+        if (magic !== this._magic) {
+            this.stream.emit('error', new Error('received magic mismatch ' + magic + ' expected ' + this._magic));
+            return;
+        }
+        const seq = hdr.readUInt16BE(this._magic_len);
+        if (!isNaN(this._recv_seq)) {
+            let recv_seq = this._recv_seq + 1;
+            if (recv_seq >= MAX_SEQ) recv_seq = 0;
+            if (recv_seq !== seq) {
+                this.stream.emit('error', new Error('received seq mismatch ' + seq + ' expected ' + recv_seq));
+                return;
+            }
+        }
+        this._recv_seq = seq;
+        this._msg_type = hdr.readUInt16BE(this._magic_len + 2);
+        const msg_len = hdr.readUInt32BE(this._magic_len + 4);
+        if (msg_len > this._max_len) {
+            this.stream.emit('error', new Error('received message too big ' + msg_len + ' expected up to ' + this._max_len));
+            return;
+        }
+        if (msg_len === 0) {
+            this.msg_handler([], this._msg_type);
+            return;
+        }
+        this._msg_len = msg_len;
+        this._msg_pos = 0;
+        this._msg = FrameStream.pool.get(msg_len);
     }
 
     /**
@@ -155,5 +327,8 @@ class FrameStream {
         }
     }
 }
+
+FrameStream.pool = pool; // PERF TEST ONLY
+FrameStream.ONREAD_MARK = ONREAD_MARK; // PERF TEST ONLY
 
 module.exports = FrameStream;

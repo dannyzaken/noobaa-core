@@ -23,6 +23,7 @@ const net_utils = require('../util/net_utils');
 const url_utils = require('../util/url_utils');
 const FrameStream = require('../util/frame_stream');
 const buffer_utils = require('../util/buffer_utils');
+const onread_pool = () => config.N2N_ONREAD_POOL === true; // PERF TEST ONLY (lazy)
 
 
 const CAND_TYPE_HOST = 'host';
@@ -628,7 +629,20 @@ Ice.prototype._connect_tcp_active_passive_pair = function(session) {
             session.close(new Error('ICE TCP AP EXHAUSTED'));
             return;
         }
-        session.tcp = net.connect(session.remote.port, session.remote.address);
+        if (onread_pool() && !self.config.tcp_tls) {
+            // PERF TEST ONLY (CONFIG_JS_N2N_ONREAD_POOL=true, plain TCP):
+            // read frames straight into pooled buffers. Node ignores onread under TLS wrap.
+            let sock = null;
+            sock = net.connect({
+                port: session.remote.port,
+                host: session.remote.address,
+                onread: FrameStream.onread_options(() => sock),
+            });
+            sock[FrameStream.ONREAD_MARK] = true;
+            session.tcp = sock;
+        } else {
+            session.tcp = net.connect(session.remote.port, session.remote.address);
+        }
         session.tcp.on('error', function(err) {
             dbg.log0('Got error', err.message);
             session.tcp.destroy();

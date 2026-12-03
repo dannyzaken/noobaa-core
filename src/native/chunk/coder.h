@@ -53,6 +53,12 @@ struct NB_Coder_Chunk {
     int lrc_frags;
     int frags_count;
     int frag_size;
+
+    // PERF TEST ONLY (#3): optional JS-owned output buffer borrowed for decode.
+    // When set and the narrow path succeeds, plaintext is written here (no malloc + external Buffer).
+    uint8_t* decode_output;
+    int decode_output_len;
+    bool decode_output_used;
 };
 
 void nb_chunk_coder_init();

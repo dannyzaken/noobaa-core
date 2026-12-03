@@ -16,12 +16,57 @@ const ChunkSplitter = require('../util/chunk_splitter');
 const CoalesceStream = require('../util/coalesce_stream');
 const system_store = require('../server/system_services/system_store').get_instance();
 
-const { MapClient } = require('./map_client');
+const { MapClient, DECODE_OUTPUT_RELEASE, DECODE_OUTPUT_DISCARD } = require('./map_client');
 const { ChunkAPI } = require('./map_api_types');
 const { RpcError } = require('../rpc');
 const { get_create_object_upload_params, CREATE_MULTIPART_PARAMS, COMPLETE_MULTIPART_PARAMS } = require('../util/object_utils');
 
 Object.isFrozen(RpcError); // otherwise unused
+
+/**
+ * PERF TEST ONLY (#3): write one buffer to an HTTP destination and settle the pool lease from
+ * the write callback only (Readable end/close is NOT safe — ServerResponse may still own queued writes).
+ * In-flight uncertain abort → discard; never-dispatched → release.
+ * @param {import('stream').Writable} dest
+ * @param {Buffer} buf
+ * @param {AbortSignal} signal
+ */
+function write_pooled_buffer_to_dest(dest, buf, signal) {
+    const release = buf[DECODE_OUTPUT_RELEASE];
+    const discard = buf[DECODE_OUTPUT_DISCARD];
+    if (signal.aborted) {
+        if (typeof release === 'function') release();
+        return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const abort = () => {
+            if (settled) return;
+            settled = true;
+            if (typeof discard === 'function') discard();
+            resolve();
+        };
+        const finish = err => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', abort);
+            if (err || signal.aborted) {
+                if (typeof discard === 'function') discard();
+                if (err && !signal.aborted) reject(err);
+                else resolve();
+                return;
+            }
+            if (typeof release === 'function') release();
+            resolve();
+        };
+        signal.addEventListener('abort', abort, { once: true });
+        try {
+            dest.write(buf, finish);
+        } catch (err) {
+            finish(err);
+        }
+    });
+}
 
 // dbg.set_module_level(5, 'core');
 
@@ -65,6 +110,7 @@ Object.isFrozen(RpcError); // otherwise unused
  * @property {number} [watermark]
  * @property {function} [missing_part_getter]
  * @property {nb.ChunkInfo[]} [prefetched_chunks]
+ * @property {boolean} [allow_decode_output_pool]
  *
  * @typedef {Object} CachedRead
  * @property {nb.ObjectInfo} object_md
@@ -586,9 +632,88 @@ class ObjectIO {
 
 
     /**
+     * PERF TEST ONLY (#3): NamespaceNB S3 GET with a real HTTP destination.
+     * Writes decoded ranges via dest.write callbacks (lease release/discard), then ends dest.
+     * Returns null so the S3 handler does not pipe a Readable onto the same response.
+     *
+     * @param {ReadParams & { streaming_writer: import('http').ServerResponse, abort_signal: AbortSignal }} params
+     * @returns {Promise<null>}
+     */
+    async read_object_to_streaming_writer(params) {
+        const dest = params.streaming_writer;
+        params.start = Number(params.start) || 0;
+        params.end = params.end === undefined ? params.object_md.size : Math.min(params.end, params.object_md.size);
+        const controller = new AbortController();
+        const signal = controller.signal;
+        const abort = () => controller.abort();
+        if (params.abort_signal.aborted || dest.destroyed) abort();
+        params.abort_signal.addEventListener('abort', abort, { once: true });
+        dest.once('error', abort);
+        dest.once('close', abort);
+
+        let pos = params.start;
+        try {
+            while (pos < params.end && !signal.aborted) {
+                const range_start = pos;
+                const requested_end = Math.min(params.end, range_start + (params.watermark || config.IO_OBJECT_RANGE_ALIGN));
+                const { chunks: prefetched_chunks, effective_end } =
+                    _take_prefetched_chunks_for_range(params.object_md, range_start, requested_end);
+                const io_sem_size = _get_io_semaphore_size(effective_end - range_start);
+                const next_pos = await this._io_buffers_sem.surround_count(io_sem_size, async () => {
+                    let cur = range_start;
+                    const buffers = await this.read_object({
+                        ...params,
+                        start: range_start,
+                        end: effective_end,
+                        prefetched_chunks,
+                    });
+                    if (!buffers || !buffers.length) return cur;
+                    let next = 0;
+                    try {
+                        while (next < buffers.length && !signal.aborted) {
+                            const buffer = buffers[next];
+                            next += 1;
+                            let data = buffer.data;
+                            if (!data) {
+                                if (!params.missing_part_getter) {
+                                    throw new Error('missing_part_getter not set for getting missing part');
+                                }
+                                data = await params.missing_part_getter(buffer.start, buffer.end);
+                                if (!data || !data.length) throw new Error('missing buffer should not be empty');
+                            }
+                            await write_pooled_buffer_to_dest(dest, data, signal);
+                            cur += data.length;
+                        }
+                    } finally {
+                        for (; next < buffers.length; next++) {
+                            const release = buffers[next].data?.[DECODE_OUTPUT_RELEASE];
+                            if (release) release();
+                        }
+                    }
+                    return cur;
+                });
+                pos = next_pos;
+                if (pos <= range_start && !signal.aborted) throw new Error('Object range read made no progress');
+            }
+            if (!signal.aborted) dest.end();
+        } catch (err) {
+            this._handle_semaphore_errors(params.client, err);
+            dbg.error('READ streaming writer error', err.stack || err);
+            if (dest.headersSent) dest.destroy(err);
+            throw err;
+        } finally {
+            params.abort_signal.removeEventListener('abort', abort);
+            dest.removeListener('error', abort);
+            dest.removeListener('close', abort);
+        }
+        return null;
+    }
+
+    /**
      *
      * returns a readable stream to the object.
      * see ObjectReader.
+     * Stock path only — does not lease decode-output pool buffers (copy/direct/LRU safe).
      * @param {ReadParams} params
      * @returns {ObjectReadable}
      */
@@ -626,6 +751,7 @@ class ObjectIO {
                         start: reader.pos,
                         end: effective_end,
                         prefetched_chunks,
+                        allow_decode_output_pool: false,
                     });
                     if (buffers && buffers.length) {
                         for (const buffer of buffers) {
@@ -681,6 +807,7 @@ class ObjectIO {
                                 ...params,
                                 start: params.object_md.size - 1024,
                                 end: params.object_md.size,
+                                allow_decode_output_pool: false,
                             });
                         });
                     } catch (err) {
@@ -720,12 +847,24 @@ class ObjectIO {
             location_info: this.location_info,
             rpc_client: params.client,
             verification_mode: this._verification_mode,
+            allow_decode_output_pool: Boolean(params.allow_decode_output_pool),
             report_error: (block_md, action, err) => this._report_error_on_object_read(params, block_md, err),
         });
-        await mc.run_read_object();
-        if (mc.had_errors) throw new Error('Read map errors');
-
-        return slice_buffers_in_range(mc.chunks, params.start, params.end);
+        let buffers;
+        try {
+            await mc.run_read_object();
+            if (mc.had_errors) throw new Error('Read map errors');
+            buffers = slice_buffers_in_range(mc.chunks, params.start, params.end);
+            return buffers;
+        } finally {
+            if (mc.allow_decode_output_pool && mc.chunks) {
+                const transferred = new Set(buffers?.map(buffer => buffer.data?.[DECODE_OUTPUT_RELEASE]));
+                for (const chunk of mc.chunks) {
+                    const release = chunk.data?.[DECODE_OUTPUT_RELEASE];
+                    if (release && !transferred.has(release)) release();
+                }
+            }
+        }
     }
 
 
@@ -861,7 +1000,13 @@ function slice_buffers_in_range(chunks, start, end) {
             buffer_end += part.chunk_offset;
         }
         pos = part_range.end;
-        buffers.push({ start: part_range.start, end: part_range.end, data: chunk.data.slice(buffer_start, buffer_end) });
+        const sliced = chunk.data.slice(buffer_start, buffer_end);
+        // PERF TEST ONLY (#3): propagate once-only pool lease onto range slices (shared ArrayBuffer).
+        const release = chunk.data[DECODE_OUTPUT_RELEASE];
+        const discard = chunk.data[DECODE_OUTPUT_DISCARD];
+        if (typeof release === 'function') sliced[DECODE_OUTPUT_RELEASE] = release;
+        if (typeof discard === 'function') sliced[DECODE_OUTPUT_DISCARD] = discard;
+        buffers.push({ start: part_range.start, end: part_range.end, data: sliced });
 
         if (pos >= end) break;
     }

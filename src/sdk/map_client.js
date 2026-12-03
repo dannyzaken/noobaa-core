@@ -23,6 +23,156 @@ const system_store = require('../server/system_services/system_store').get_insta
 
 const { ChunkAPI } = require('./map_api_types');
 const { RpcError, RPC_BUFFERS } = require('../rpc');
+const FrameStream = require('../util/frame_stream'); // PERF TEST ONLY (onread receive pool)
+
+const RPC_BUFFERS_IOV = Symbol.for('nb_rpc_buffers_iov'); // PERF TEST ONLY
+const DECODE_OUTPUT_RELEASE = Symbol.for('nb_decode_output_release'); // PERF TEST ONLY
+const DECODE_OUTPUT_DISCARD = Symbol.for('nb_decode_output_discard'); // PERF TEST ONLY
+const iov_stats = { blocks: 0, slices: 0 }; // PERF TEST ONLY
+const decode_output_pool_enabled = () => config.DECODE_OUTPUT_POOL === true; // PERF TEST ONLY
+const chunk_cache_bypass = () => config.IO_CHUNK_READ_CACHE_BYPASS === true; // PERF TEST ONLY
+const n2n_onread_pool = () => config.N2N_ONREAD_POOL === true; // PERF TEST ONLY
+
+// PERF TEST ONLY (#3): bounded per-fork pool of JS-owned decode output buffers.
+const DECODE_OUT_POOL_CLASS = 4 * 1024 * 1024;
+const DECODE_OUT_POOL_MAX_FREE = 32;
+const DECODE_OUT_POOL_MAX_FREE_BYTES = 128 * 1024 * 1024;
+const decode_out_free = []; // ArrayBuffer[]
+const decode_out_out = new WeakSet(); // checked-out ArrayBuffers (release/discard at most once)
+const decode_out_stats = {
+    get: 0, reuse: 0, alloc: 0, release: 0, discard: 0, dropped: 0, fallback: 0, free_bytes: 0,
+};
+
+function decode_output_pool_get(size) {
+    decode_out_stats.get += 1;
+    const class_size = Math.max(DECODE_OUT_POOL_CLASS, Math.ceil(size / DECODE_OUT_POOL_CLASS) * DECODE_OUT_POOL_CLASS);
+    let ab;
+    while (decode_out_free.length) {
+        const candidate = decode_out_free.pop();
+        decode_out_stats.free_bytes -= candidate.byteLength;
+        if (candidate.byteLength >= size) {
+            decode_out_stats.reuse += 1;
+            ab = candidate;
+            break;
+        }
+        decode_out_stats.dropped += 1;
+    }
+    if (!ab) {
+        decode_out_stats.alloc += 1;
+        ab = Buffer.allocUnsafeSlow(class_size).buffer;
+    }
+    decode_out_out.add(ab);
+    return Buffer.from(ab, 0, size);
+}
+
+function decode_output_pool_release(buf) {
+    const ab = buf && buf.buffer;
+    if (!ab || !decode_out_out.has(ab)) return;
+    decode_out_out.delete(ab);
+    decode_out_stats.release += 1;
+    if (decode_out_free.length < DECODE_OUT_POOL_MAX_FREE &&
+        decode_out_stats.free_bytes + ab.byteLength <= DECODE_OUT_POOL_MAX_FREE_BYTES) {
+        if (config.IO_POOL_POISON) Buffer.from(ab).fill(0xdb);
+        decode_out_free.push(ab);
+        decode_out_stats.free_bytes += ab.byteLength;
+    } else {
+        decode_out_stats.dropped += 1;
+    }
+}
+
+if (config.GC_STATS) {
+    const { PerformanceObserver, constants } = require('perf_hooks');
+    let majors = 0;
+    let major_ms = 0;
+    new PerformanceObserver(list => {
+        for (const entry of list.getEntries()) {
+            if (entry.detail.kind === constants.NODE_PERFORMANCE_GC_MAJOR) {
+                majors += 1;
+                major_ms += entry.duration;
+            }
+        }
+    }).observe({ entryTypes: ['gc'] });
+    dbg.log0('IO_SWITCHES', JSON.stringify({
+        tls: config.N2N_TCP_TLS,
+        iov: config.RPC_IOV_BUFFERS,
+        onread: config.N2N_ONREAD_POOL && !config.N2N_TCP_TLS,
+        writer: config.IO_DECODE_OUTPUT_WRITER || config.DECODE_OUTPUT_POOL,
+        decpool: config.DECODE_OUTPUT_POOL,
+        poison: config.IO_POOL_POISON,
+    }));
+    setInterval(() => {
+        const { external, arrayBuffers, rss, heapUsed } = process.memoryUsage();
+        dbg.log0('GC_STATS 30s:', JSON.stringify({
+            majors, major_ms, external, arrayBuffers, rss, heapUsed,
+            receive: FrameStream.pool.stats, decode: decode_out_stats, iov: iov_stats,
+        }));
+        majors = 0;
+        major_ms = 0;
+    }, 30_000).unref();
+}
+
+/** Drop checkout without returning to the free list (uncertain abort / in-flight write). */
+function decode_output_pool_discard(buf) {
+    const ab = buf && buf.buffer;
+    if (!ab || !decode_out_out.has(ab)) return;
+    decode_out_out.delete(ab);
+    decode_out_stats.discard += 1;
+}
+
+/**
+ * Attach once-only release (safe reuse) and discard (do not reuse) to a pooled buffer.
+ * @returns {{ release: () => void, discard: () => void }}
+ */
+function attach_decode_output_lease(buf) {
+    let state = 'held'; // held | released | discarded
+    const release = () => {
+        if (state !== 'held') return;
+        state = 'released';
+        decode_output_pool_release(buf);
+    };
+    const discard = () => {
+        if (state !== 'held') return;
+        state = 'discarded';
+        decode_output_pool_discard(buf);
+    };
+    buf[DECODE_OUTPUT_RELEASE] = release;
+    buf[DECODE_OUTPUT_DISCARD] = discard;
+    return { release, discard };
+}
+
+/**
+ * PERF TEST ONLY: return onread-pooled frag input buffers after decode is done with them.
+ * Safe to call more than once; FrameStream.pool.release is at-most-once per ArrayBuffer.
+ * @param {nb.Frag[]} frags
+ */
+function release_frag_input_buffers(frags) {
+    for (const frag of frags) {
+        const d = frag.data;
+        if (!d) continue;
+        if (Array.isArray(d)) {
+            for (const b of d) FrameStream.pool.release(b);
+        } else {
+            FrameStream.pool.release(d);
+        }
+        frag.data = undefined;
+    }
+}
+
+/**
+ * Narrow #3 eligibility: encrypted snappy, single data frag, no EC/LRC.
+ * @param {nb.Chunk} chunk
+ */
+function can_use_decode_output_pool(chunk) {
+    const cfg = chunk.chunk_coder_config;
+    return Boolean(
+        cfg &&
+        cfg.cipher_type === 'aes-256-gcm' &&
+        cfg.compress_type === 'snappy' &&
+        (cfg.data_frags || 1) === 1 &&
+        !(cfg.parity_frags > 0) &&
+        !(cfg.lrc_frags > 0)
+    );
+}
 
 // semphores global to the client
 const block_write_sem_global = new semaphore.Semaphore(config.IO_WRITE_CONCURRENCY_GLOBAL);
@@ -95,6 +245,7 @@ class MapClient {
      * @param {boolean} [props.check_dups]
      * @param {boolean} [props.skip_put_mapping]
      * @param {boolean} [props.verification_mode]
+     * @param {boolean} [props.allow_decode_output_pool] PERF TEST ONLY: set only for NamespaceNB GET with HTTP writer
      * @param {Object} props.rpc_client
      * @param {string} [props.desc]
      * @param {nb.Tier[]} [props.current_tiers]
@@ -116,6 +267,10 @@ class MapClient {
         this.had_errors = false;
         this.current_tiers = props.current_tiers;
         this.verification_mode = props.verification_mode || false;
+        // PERF TEST ONLY (#3): never pool for copy/direct/LRU paths — only explicit streaming GET writer.
+        this.allow_decode_output_pool = Boolean(props.allow_decode_output_pool) &&
+            decode_output_pool_enabled() &&
+            !this.verification_mode;
         Object.seal(this);
     }
 
@@ -433,7 +588,8 @@ class MapClient {
      * @param {nb.Chunk} chunk
      */
     async read_chunk(chunk) {
-        if (this.verification_mode) {
+        // PERF TEST ONLY: bypass LRU when pooling (must not pin borrowed bytes) or explicit A/B bypass.
+        if (this.verification_mode || this.allow_decode_output_pool || chunk_cache_bypass()) {
             await this.read_chunk_data(chunk);
         } else {
             const cached_data = await chunk_read_cache.get_with_cache({
@@ -451,42 +607,69 @@ class MapClient {
         const all_frags = chunk.frags;
         const data_frags = all_frags.filter(frag => frag.data_index >= 0);
 
-        // start by reading from the data fragments of the chunk
-        // because this is most effective and does not require decoding
-        await Promise.all(data_frags.map(frag => this.read_frag(frag, chunk)));
         try {
-            await this.decode_chunk(chunk);
-        } catch (err) {
-            // verification mode will error if data fragments cannot be decoded
-            if (this.verification_mode) throw err;
-            if (data_frags.length === all_frags.length) throw err;
-            dbg.warn('READ _read_part: failed to read data frags, trying all frags',
-                err.stack || err,
-                'err.chunks', util.inspect(err.chunks, true, null, true)
-            );
+            // start by reading from the data fragments of the chunk
+            // because this is most effective and does not require decoding
+            await Promise.all(data_frags.map(frag => this.read_frag(frag, chunk)));
+            try {
+                await this.decode_chunk(chunk);
+            } catch (err) {
+                // verification mode will error if data fragments cannot be decoded
+                if (this.verification_mode) throw err;
+                if (data_frags.length === all_frags.length) throw err;
+                dbg.warn('READ _read_part: failed to read data frags, trying all frags',
+                    err.stack || err,
+                    'err.chunks', util.inspect(err.chunks, true, null, true)
+                );
 
-            await Promise.all(all_frags.map(frag => this.read_frag(frag, chunk)));
-            await this.decode_chunk(chunk);
-        }
+                await Promise.all(all_frags.map(frag => this.read_frag(frag, chunk)));
+                await this.decode_chunk(chunk);
+            }
 
-        // verification mode will also read the parity frags and decode it
-        // by adding the minimum number of data fragments needed
-        if (this.verification_mode) {
-            const saved_data = chunk.data;
-            chunk.data = undefined;
-            for (const frag of data_frags) frag.data = undefined;
-            const parity_frags = all_frags.filter(frag => frag.parity_index >= 0);
-            const verify_frags = parity_frags.concat(data_frags.slice(0, data_frags.length - parity_frags.length));
-            await Promise.all(verify_frags.map(frag => this.read_frag(frag, chunk)));
-            await this.decode_chunk(chunk);
-            assert(chunk.data.equals(saved_data));
+            // verification mode will also read the parity frags and decode it
+            // by adding the minimum number of data fragments needed
+            if (this.verification_mode) {
+                const saved_data = chunk.data;
+                chunk.data = undefined;
+                for (const frag of data_frags) frag.data = undefined;
+                const parity_frags = all_frags.filter(frag => frag.parity_index >= 0);
+                const verify_frags = parity_frags.concat(data_frags.slice(0, data_frags.length - parity_frags.length));
+                await Promise.all(verify_frags.map(frag => this.read_frag(frag, chunk)));
+                await this.decode_chunk(chunk);
+                assert(chunk.data.equals(saved_data));
+            }
+        } finally {
+            // PERF TEST ONLY: hold input leases through native decode / retries / failures, then release once.
+            if (n2n_onread_pool() && !this.verification_mode) {
+                release_frag_input_buffers(all_frags);
+            }
         }
     }
 
     async decode_chunk(chunk) {
-        await new Promise((resolve, reject) =>
-            nb_native().chunk_coder('dec', chunk, err => (err ? reject(err) : resolve()))
-        );
+        let out;
+        let lease;
+        if (this.allow_decode_output_pool && can_use_decode_output_pool(chunk)) {
+            out = decode_output_pool_get(chunk.size);
+            lease = attach_decode_output_lease(out);
+            // native takes its own strong napi_ref to this Buffer (independent of chunk.decode_output).
+            chunk.decode_output = out;
+        }
+        try {
+            await new Promise((resolve, reject) =>
+                nb_native().chunk_coder('dec', chunk, err => (err ? reject(err) : resolve()))
+            );
+            if (lease && chunk.data !== out) {
+                // native fell back to stock external buffer — return the unused pool buffer
+                decode_out_stats.fallback += 1;
+                lease.release();
+            }
+        } catch (err) {
+            if (lease) lease.release();
+            throw err;
+        } finally {
+            if (chunk.decode_output) delete chunk.decode_output;
+        }
     }
 
     async encode_chunk(chunk) {
@@ -556,6 +739,17 @@ class MapClient {
                     auth_token: null // ignore the client options when talking to agents
                 });
 
+                // PERF TEST ONLY (CONFIG_JS_RPC_IOV_BUFFERS=true): pass received slices to the decoder (no join)
+                const iov = !this.verification_mode && res[RPC_BUFFERS][RPC_BUFFERS_IOV];
+                if (iov && iov.data) {
+                    iov_stats.blocks += 1;
+                    iov_stats.slices += iov.data.length;
+                    if (iov_stats.blocks % 1000 === 1) {
+                        dbg.log0('RPC_IOV_BUFFERS: blocks', iov_stats.blocks,
+                            'avg slices', (iov_stats.slices / iov_stats.blocks).toFixed(1));
+                    }
+                    return iov.data;
+                }
                 /** @type {Buffer} */
                 const data = res[RPC_BUFFERS].data;
 
@@ -683,3 +877,14 @@ class MapClient {
 }
 
 exports.MapClient = MapClient;
+// PERF TEST ONLY — exported for unit tests / measurement stats
+exports.DECODE_OUTPUT_RELEASE = DECODE_OUTPUT_RELEASE;
+exports.DECODE_OUTPUT_DISCARD = DECODE_OUTPUT_DISCARD;
+exports.decode_out_stats = decode_out_stats;
+exports._test_decode_output_pool = {
+    get: decode_output_pool_get,
+    release: decode_output_pool_release,
+    discard: decode_output_pool_discard,
+    attach: attach_decode_output_lease,
+    can_use: can_use_decode_output_pool,
+};

@@ -82,7 +82,9 @@ class RpcN2NAgent extends EventEmitter {
             },
             tcp_transient_passive: false,
             tcp_simultaneous_open: false,
-            tcp_tls: true,
+            // PERF TEST ONLY: CONFIG_JS_N2N_TCP_TLS=false turns N2N TLS off on this endpoint
+            // (agents still follow system n2n_config). Default true preserves stock behavior.
+            tcp_tls: config.N2N_TCP_TLS !== false,
 
             // udp options
             udp_port: true,

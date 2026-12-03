@@ -3,6 +3,7 @@
 #include "../util/napi.h"
 #include "coder.h"
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,15 +18,24 @@ struct CoderAsync {
     int chunks_count;
     napi_ref r_chunks;
     napi_ref r_callback;
+    // PERF TEST ONLY (#3): strong refs to each chunk's decode_output Buffer (independent of chunk props).
+    napi_ref* r_decode_outputs;
     napi_async_work work;
 };
 
 static napi_value _nb_chunk_coder(napi_env env, napi_callback_info info);
 static void _nb_coder_async_execute(napi_env env, void* data);
 static void _nb_coder_async_complete(napi_env env, napi_status status, void* data);
-static void _nb_coder_load_chunk(napi_env env, napi_value v_chunk, struct NB_Coder_Chunk* chunk);
+static void _nb_coder_load_chunk(
+    napi_env env, napi_value v_chunk, struct NB_Coder_Chunk* chunk, napi_ref* p_decode_output_ref);
 static void _nb_coder_update_chunk(
-    napi_env env, napi_value v_chunk, napi_value* v_err, struct NB_Coder_Chunk* chunk);
+    napi_env env,
+    napi_value v_chunk,
+    napi_value* v_err,
+    struct NB_Coder_Chunk* chunk,
+    napi_ref decode_output_ref);
+static void _nb_coder_publish_decode_output(
+    napi_env env, napi_value v_chunk, struct NB_Coder_Chunk* chunk, napi_ref decode_output_ref);
 
 void
 chunk_coder_napi(napi_env env, napi_value exports)
@@ -97,13 +107,15 @@ _nb_chunk_coder(napi_env env, napi_callback_info info)
         napi_value v_err = 0;
         for (uint32_t i = 0; i < chunks_len; ++i) {
             struct NB_Coder_Chunk chunk;
+            napi_ref r_decode_output = 0;
             napi_value v_chunk = v_chunks;
             if (is_chunks_array) napi_get_element(env, v_chunks, i, &v_chunk);
             nb_chunk_init(&chunk);
             chunk.coder = coder_type;
-            _nb_coder_load_chunk(env, v_chunk, &chunk);
+            _nb_coder_load_chunk(env, v_chunk, &chunk, &r_decode_output);
             nb_chunk_coder(&chunk);
-            _nb_coder_update_chunk(env, v_chunk, &v_err, &chunk);
+            _nb_coder_update_chunk(env, v_chunk, &v_err, &chunk, r_decode_output);
+            if (r_decode_output) napi_delete_reference(env, r_decode_output);
             nb_chunk_free(&chunk);
         }
         if (v_err) {
@@ -118,6 +130,7 @@ _nb_chunk_coder(napi_env env, napi_callback_info info)
         struct CoderAsync* async = nb_new(struct CoderAsync);
         async->chunks = nb_new_arr(chunks_len, struct NB_Coder_Chunk);
         async->chunks_count = chunks_len;
+        async->r_decode_outputs = 0;
 
         for (uint32_t i = 0; i < chunks_len; ++i) {
             struct NB_Coder_Chunk* chunk = async->chunks + i;
@@ -125,7 +138,13 @@ _nb_chunk_coder(napi_env env, napi_callback_info info)
             if (is_chunks_array) napi_get_element(env, v_chunks, i, &v_chunk);
             nb_chunk_init(chunk);
             chunk->coder = coder_type;
-            _nb_coder_load_chunk(env, v_chunk, chunk);
+            napi_ref r_decode_output = 0;
+            _nb_coder_load_chunk(env, v_chunk, chunk, &r_decode_output);
+            if (r_decode_output && !async->r_decode_outputs) {
+                async->r_decode_outputs = nb_new_arr(chunks_len, napi_ref);
+                memset(async->r_decode_outputs, 0, sizeof(napi_ref) * chunks_len);
+            }
+            if (r_decode_output) async->r_decode_outputs[i] = r_decode_output;
         }
 
         napi_create_reference(env, v_chunks, 1, &async->r_chunks);
@@ -139,8 +158,10 @@ _nb_chunk_coder(napi_env env, napi_callback_info info)
 }
 
 static void
-_nb_coder_load_chunk(napi_env env, napi_value v_chunk, struct NB_Coder_Chunk* chunk)
+_nb_coder_load_chunk(
+    napi_env env, napi_value v_chunk, struct NB_Coder_Chunk* chunk, napi_ref* p_decode_output_ref)
 {
+    if (p_decode_output_ref) *p_decode_output_ref = 0;
     napi_value v_config;
     napi_get_named_property(env, v_chunk, "chunk_coder_config", &v_config);
     nb_napi_get_str(
@@ -177,6 +198,23 @@ _nb_coder_load_chunk(napi_env env, napi_value v_chunk, struct NB_Coder_Chunk* ch
         // TODO fail if no data? - nb_chunk_error(chunk, "chunk.data should be buffer/s");
 
     } else if (chunk->coder == NB_Coder_Type::DECODER) {
+
+        // PERF TEST ONLY (#3): borrow optional JS-owned decode_output Buffer.
+        // Keep a strong napi_ref to the Buffer itself across async work (not via mutable chunk props).
+        napi_value v_decode_output = 0;
+        bool is_decode_output_buffer = false;
+        napi_get_named_property(env, v_chunk, "decode_output", &v_decode_output);
+        napi_is_buffer(env, v_decode_output, &is_decode_output_buffer);
+        if (is_decode_output_buffer) {
+            void* out_data = 0;
+            size_t out_len = 0;
+            napi_get_buffer_info(env, v_decode_output, &out_data, &out_len);
+            if (out_len <= INT_MAX &&
+                napi_create_reference(env, v_decode_output, 1, p_decode_output_ref) == napi_ok) {
+                chunk->decode_output = (uint8_t*)out_data;
+                chunk->decode_output_len = (int)out_len;
+            }
+        }
 
         napi_value v_frags = 0;
         bool is_frags_array = false;
@@ -234,7 +272,8 @@ _nb_coder_async_complete(napi_env env, napi_status status, void* data)
         struct NB_Coder_Chunk* chunk = async->chunks + i;
         napi_value v_chunk = v_chunks;
         if (is_chunks_array) napi_get_element(env, v_chunks, i, &v_chunk);
-        _nb_coder_update_chunk(env, v_chunk, &v_err, chunk);
+        const napi_ref r_decode_output = async->r_decode_outputs ? async->r_decode_outputs[i] : 0;
+        _nb_coder_update_chunk(env, v_chunk, &v_err, chunk, r_decode_output);
         nb_chunk_free(chunk);
     }
 
@@ -242,6 +281,12 @@ _nb_coder_async_complete(napi_env env, napi_status status, void* data)
     napi_value v_callback_args[] = { v_err, v_chunks };
     napi_make_callback(env, 0, v_global, v_callback, 2, v_callback_args, 0);
 
+    if (async->r_decode_outputs) {
+        for (int i = 0; i < async->chunks_count; ++i) {
+            if (async->r_decode_outputs[i]) napi_delete_reference(env, async->r_decode_outputs[i]);
+        }
+        nb_free(async->r_decode_outputs);
+    }
     napi_delete_reference(env, async->r_chunks);
     napi_delete_reference(env, async->r_callback);
     napi_delete_async_work(env, async->work);
@@ -251,8 +296,53 @@ _nb_coder_async_complete(napi_env env, napi_status status, void* data)
 }
 
 static void
+_nb_coder_publish_decode_output(
+    napi_env env, napi_value v_chunk, struct NB_Coder_Chunk* chunk, napi_ref decode_output_ref)
+{
+    napi_value v_out = 0;
+    bool is_buf = false;
+    if (decode_output_ref) {
+        napi_get_reference_value(env, decode_output_ref, &v_out);
+    }
+    napi_is_buffer(env, v_out, &is_buf);
+    if (!is_buf) {
+        nb_napi_set_bufs(env, v_chunk, "data", &chunk->data);
+        return;
+    }
+
+    void* data = 0;
+    size_t len = 0;
+    napi_get_buffer_info(env, v_out, &data, &len);
+    if ((int)len == chunk->size) {
+        napi_set_named_property(env, v_chunk, "data", v_out);
+    } else if ((int)len > chunk->size) {
+        // Exact-length view over the same JS-owned memory (no external alloc / no copy).
+        napi_value v_subarray = 0;
+        napi_value v_zero = 0;
+        napi_value v_size = 0;
+        napi_value v_view = 0;
+        napi_get_named_property(env, v_out, "subarray", &v_subarray);
+        napi_create_int32(env, 0, &v_zero);
+        napi_create_int32(env, chunk->size, &v_size);
+        napi_value argv[2] = { v_zero, v_size };
+        napi_call_function(env, v_out, v_subarray, 2, argv, &v_view);
+        napi_set_named_property(env, v_chunk, "data", v_view);
+    } else {
+        // Undersized — should have failed in native; fall back to stock publish.
+        nb_napi_set_bufs(env, v_chunk, "data", &chunk->data);
+        return;
+    }
+    nb_bufs_free(&chunk->data);
+    nb_bufs_init(&chunk->data);
+}
+
+static void
 _nb_coder_update_chunk(
-    napi_env env, napi_value v_chunk, napi_value* v_err, struct NB_Coder_Chunk* chunk)
+    napi_env env,
+    napi_value v_chunk,
+    napi_value* v_err,
+    struct NB_Coder_Chunk* chunk,
+    napi_ref decode_output_ref)
 {
     if (chunk->errors.count) {
         if (!*v_err) {
@@ -326,7 +416,12 @@ _nb_coder_update_chunk(
 
     } else if (chunk->coder == NB_Coder_Type::DECODER) {
 
-        nb_napi_set_bufs(env, v_chunk, "data", &chunk->data);
+        if (chunk->decode_output_used) {
+            // PERF TEST ONLY (#3): publish from the strong Buffer ref (not chunk.decode_output property).
+            _nb_coder_publish_decode_output(env, v_chunk, chunk, decode_output_ref);
+        } else {
+            nb_napi_set_bufs(env, v_chunk, "data", &chunk->data);
+        }
     }
 }
 }
