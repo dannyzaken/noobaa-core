@@ -313,7 +313,11 @@ function verify_block(block_md, data, stored_md) {
     if (typeof block_md.size === 'number' && data.length !== block_md.size) {
         throw new DelegateReadError(REASONS.SIZE_MISMATCH);
     }
-    if (block_md.digest_type && block_md.digest_b64) {
+    // PERF PROTOTYPE: this hash runs synchronously on the endpoint main thread
+    // (stock: the agent hashes on its main thread). Toggle so the test can
+    // measure its cost; the native decoder still checks the frag digest.
+    if (config.BLOCK_STORE_FS_DELEGATE_VERIFY_DIGEST !== false &&
+        block_md.digest_type && block_md.digest_b64) {
         const digest_b64 = crypto.createHash(block_md.digest_type).update(data).digest('base64');
         if (digest_b64 !== block_md.digest_b64) {
             throw new DelegateReadError(REASONS.DIGEST_MISMATCH);
