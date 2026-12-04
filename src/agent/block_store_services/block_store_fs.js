@@ -13,7 +13,11 @@ const os_utils = require('../../util/os_utils');
 const nb_native = require('../../util/nb_native');
 const string_utils = require('../../util/string_utils');
 const BlockStoreBase = require('./block_store_base').BlockStoreBase;
-const get_block_internal_dir = require('./block_store_base').get_block_internal_dir;
+const {
+    get_block_internal_dir,
+    get_block_data_path,
+    get_block_meta_path,
+} = require('./block_store_path');
 const { RpcError } = require('../../rpc');
 const {
     STORAGE_CLASS_STANDARD,
@@ -451,13 +455,11 @@ class BlockStoreFs extends BlockStoreBase {
     }
 
     _get_block_data_path(block_id) {
-        const block_dir = get_block_internal_dir(block_id);
-        return path.join(this.blocks_path_root, block_dir, block_id + '.data');
+        return get_block_data_path(this.root_path, block_id);
     }
 
     _get_block_meta_path(block_id) {
-        const block_dir = get_block_internal_dir(block_id);
-        return path.join(this.blocks_path_root, block_dir, block_id + '.meta');
+        return get_block_meta_path(this.root_path, block_id);
     }
 
     _get_block_other_path(file) {
@@ -494,3 +496,5 @@ function try_parse_block_md(str) {
 
 // EXPORTS
 exports.BlockStoreFs = BlockStoreFs;
+exports.get_block_data_path = get_block_data_path;
+exports.get_block_meta_path = get_block_meta_path;
