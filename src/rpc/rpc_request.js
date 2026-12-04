@@ -10,8 +10,7 @@ const RpcError = require('./rpc_error');
 const time_utils = require('../util/time_utils');
 const buffer_utils = require('../util/buffer_utils');
 const js_utils = require('../util/js_utils');
-
-const RPC_BUFFERS = Symbol('RPC_BUFFERS');
+const { RPC_BUFFERS } = require('./rpc_buffers');
 
 /**
  *
