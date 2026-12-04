@@ -30,6 +30,7 @@ const BlockStoreS3 = require('./block_store_services/block_store_s3').BlockStore
 const BlockStoreGoogle = require('./block_store_services/block_store_google').BlockStoreGoogle;
 const BlockStoreMem = require('./block_store_services/block_store_mem').BlockStoreMem;
 const BlockStoreAzure = require('./block_store_services/block_store_azure').BlockStoreAzure;
+const fs_delegate = require('./block_store_services/block_store_fs_delegate');
 
 
 
@@ -388,6 +389,9 @@ class Agent {
                 this.ssl_context = { ...ssl_utils.generate_ssl_certificate(), honorCipherOrder: true };
                 // update the n2n ssl to use my certificate
                 this.n2n_agent.set_ssl_context(this.ssl_context);
+                // PERF PROTOTYPE: a restarted agent already has node_id in its token.
+                // Wait so the file exists before the first heartbeat.
+                return this._publish_fs_delegate_identity(fs_delegate.node_id_from_auth_token(token));
             })
             .then(() => {
                 if (this.block_store) {
@@ -752,6 +756,20 @@ class Agent {
 
     update_node_service(req) {
         this.location_info = req.rpc_params.location_info;
+        const node_id = this.location_info && this.location_info.node_id;
+        return this._publish_fs_delegate_identity(node_id);
+    }
+
+    // PERF PROTOTYPE: write <storage_path>/noobaa_node_identity.json once this
+    // agent knows its node id. The endpoint scans that file to map block_md.node
+    // onto this directory. No-op unless the identity/read flag is on, and a
+    // write error is logged rather than failed back to the server.
+    _publish_fs_delegate_identity(node_id) {
+        if (this.node_type !== 'BLOCK_STORE_FS' || !this.storage_path || !node_id) {
+            return Promise.resolve();
+        }
+        return fs_delegate.write_node_identity(this.storage_path, String(node_id), this.node_name)
+            .catch(err => this.dbg.warn('PERF PROTOTYPE: node identity write failed', this.storage_path, err));
     }
 
     _disable_service() {
@@ -938,6 +956,7 @@ class Agent {
             .then(() => {
                 dbg.log0('update_auth_token: using new token');
                 this.client.options.auth_token = auth_token;
+                return this._publish_fs_delegate_identity(fs_delegate.node_id_from_auth_token(auth_token));
             });
     }
 

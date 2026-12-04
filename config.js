@@ -1314,6 +1314,20 @@ config.BLOCK_STORE_FS_XATTR_TRIGGER_RECALL = 'user._trigger.recall';
 config.BLOCK_STORE_FS_XATTR_TRIGGER_MIGRATE = 'user._trigger.migrate';
 config.BLOCK_STORE_FS_XATTR_TRIGGER_PREMIGRATE = 'user._trigger.premigrate';
 
+// PERF PROTOTYPE (RHSTOR-9608): endpoint reads BLOCK_STORE_FS blocks from a
+// shared mount (CephFS) instead of the agent RPC. All default off, so an
+// image with these flags unset behaves like stock.
+//   Endpoint: CONFIG_JS_BLOCK_STORE_FS_DELEGATE_READ=true
+//             CONFIG_JS_BLOCK_STORE_FS_DELEGATE_ROOT=/mnt/nb-blocks
+//   Agents:   CONFIG_JS_BLOCK_STORE_FS_DELEGATE_IDENTITY=true
+// READ=true also publishes the agent identity file, so one flag on every
+// pod is enough when the endpoint is the only process that has ROOT set.
+config.BLOCK_STORE_FS_DELEGATE_READ = false;
+config.BLOCK_STORE_FS_DELEGATE_ROOT = '';
+config.BLOCK_STORE_FS_DELEGATE_IDENTITY = false;
+config.BLOCK_STORE_FS_DELEGATE_STATS_INTERVAL_MS = 30 * 1000;
+config.BLOCK_STORE_FS_DELEGATE_RESCAN_MIN_MS = 5 * 1000;
+
 config.TIERING_TTL_WORKER_ENABLED = false;
 config.TIERING_TTL_WORKER_BATCH_SIZE = 1000;
 config.TIERING_TTL_WORKER_BATCH_DELAY = 1 * 60 * 1000; // 1 minutes

@@ -61,6 +61,7 @@ require('../../unit_tests/internal/test_chunk_coder');
 require('../../unit_tests/internal/test_chunk_splitter');
 require('../../unit_tests/internal/test_chunk_config_utils');
 require('../../unit_tests/internal/test_map_server');
+require('../../unit_tests/internal/test_block_store_fs_delegate');
 require('../../unit_tests/internal/test_core_init');
 require('../../unit_tests/internal/test_bg_workers');
 //require('./test_md_aggregator_unit');
