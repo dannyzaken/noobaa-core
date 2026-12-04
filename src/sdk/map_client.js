@@ -80,6 +80,23 @@ function decode_output_pool_release(buf) {
     }
 }
 
+// PERF TEST ONLY: one startup line with the effective switches whenever any of them is not stock,
+// so the perf team can check that the env vars took effect.
+if (config.GC_STATS || config.RPC_IOV_BUFFERS || config.N2N_ONREAD_POOL || config.N2N_TCP_TLS === false ||
+    config.DECODE_OUTPUT_POOL || config.IO_DECODE_OUTPUT_WRITER || config.IO_CHUNK_READ_CACHE_BYPASS ||
+    config.IO_POOL_POISON) {
+    dbg.log0('IO_SWITCHES', JSON.stringify({
+        tls: config.N2N_TCP_TLS,
+        iov: config.RPC_IOV_BUFFERS,
+        onread: config.N2N_ONREAD_POOL && !config.N2N_TCP_TLS,
+        writer: config.IO_DECODE_OUTPUT_WRITER || config.DECODE_OUTPUT_POOL,
+        decpool: config.DECODE_OUTPUT_POOL,
+        cache_bypass: config.IO_CHUNK_READ_CACHE_BYPASS || config.DECODE_OUTPUT_POOL,
+        poison: config.IO_POOL_POISON,
+        gc_stats: config.GC_STATS,
+    }));
+}
+
 if (config.GC_STATS) {
     const { PerformanceObserver, constants } = require('perf_hooks');
     let majors = 0;
@@ -92,14 +109,6 @@ if (config.GC_STATS) {
             }
         }
     }).observe({ entryTypes: ['gc'] });
-    dbg.log0('IO_SWITCHES', JSON.stringify({
-        tls: config.N2N_TCP_TLS,
-        iov: config.RPC_IOV_BUFFERS,
-        onread: config.N2N_ONREAD_POOL && !config.N2N_TCP_TLS,
-        writer: config.IO_DECODE_OUTPUT_WRITER || config.DECODE_OUTPUT_POOL,
-        decpool: config.DECODE_OUTPUT_POOL,
-        poison: config.IO_POOL_POISON,
-    }));
     setInterval(() => {
         const { external, arrayBuffers, rss, heapUsed } = process.memoryUsage();
         dbg.log0('GC_STATS 30s:', JSON.stringify({

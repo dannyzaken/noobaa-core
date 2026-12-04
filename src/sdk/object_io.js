@@ -24,6 +24,41 @@ const { get_create_object_upload_params, CREATE_MULTIPART_PARAMS, COMPLETE_MULTI
 Object.isFrozen(RpcError); // otherwise unused
 
 /**
+ * PERF TEST ONLY (#3): write one read window to the destination, in order, and settle every pool lease:
+ * written buffers settle from their write callback, the rest (abort/error) are released here.
+ * @param {Array<{ start: number, end: number, data: Buffer | null }>} buffers
+ * @param {import('stream').Writable} dest
+ * @param {AbortSignal} signal
+ * @param {(start: number, end: number) => Promise<Buffer>} [missing_part_getter]
+ * @returns {Promise<number>} bytes written
+ */
+async function write_buffers_to_dest(buffers, dest, signal, missing_part_getter) {
+    if (!buffers || !buffers.length) return 0;
+    let written = 0;
+    let next = 0;
+    try {
+        while (next < buffers.length && !signal.aborted) {
+            const buffer = buffers[next];
+            next += 1;
+            let data = buffer.data;
+            if (!data) {
+                if (!missing_part_getter) throw new Error('missing_part_getter not set for getting missing part');
+                data = await missing_part_getter(buffer.start, buffer.end);
+                if (!data || !data.length) throw new Error('missing buffer should not be empty');
+            }
+            await write_pooled_buffer_to_dest(dest, data, signal);
+            written += data.length;
+        }
+    } finally {
+        for (; next < buffers.length; next++) {
+            const release = buffers[next].data?.[DECODE_OUTPUT_RELEASE];
+            if (release) release();
+        }
+    }
+    return written;
+}
+
+/**
  * PERF TEST ONLY (#3): write one buffer to an HTTP destination and settle the pool lease from
  * the write callback only (Readable end/close is NOT safe — ServerResponse may still own queued writes).
  * In-flight uncertain abort → discard; never-dispatched → release.
@@ -659,40 +694,17 @@ class ObjectIO {
                 const { chunks: prefetched_chunks, effective_end } =
                     _take_prefetched_chunks_for_range(params.object_md, range_start, requested_end);
                 const io_sem_size = _get_io_semaphore_size(effective_end - range_start);
-                const next_pos = await this._io_buffers_sem.surround_count(io_sem_size, async () => {
-                    let cur = range_start;
-                    const buffers = await this.read_object({
+                // The IO semaphore covers the read only, as in the stock ObjectReadable path: the client
+                // writes below run after it is released, so slow clients do not hold it (review R3).
+                const buffers = await this._io_buffers_sem.surround_count(io_sem_size, () =>
+                    this.read_object({
                         ...params,
                         start: range_start,
                         end: effective_end,
                         prefetched_chunks,
-                    });
-                    if (!buffers || !buffers.length) return cur;
-                    let next = 0;
-                    try {
-                        while (next < buffers.length && !signal.aborted) {
-                            const buffer = buffers[next];
-                            next += 1;
-                            let data = buffer.data;
-                            if (!data) {
-                                if (!params.missing_part_getter) {
-                                    throw new Error('missing_part_getter not set for getting missing part');
-                                }
-                                data = await params.missing_part_getter(buffer.start, buffer.end);
-                                if (!data || !data.length) throw new Error('missing buffer should not be empty');
-                            }
-                            await write_pooled_buffer_to_dest(dest, data, signal);
-                            cur += data.length;
-                        }
-                    } finally {
-                        for (; next < buffers.length; next++) {
-                            const release = buffers[next].data?.[DECODE_OUTPUT_RELEASE];
-                            if (release) release();
-                        }
-                    }
-                    return cur;
-                });
-                pos = next_pos;
+                    })
+                );
+                pos = range_start + await write_buffers_to_dest(buffers, dest, signal, params.missing_part_getter);
                 if (pos <= range_start && !signal.aborted) throw new Error('Object range read made no progress');
             }
             if (!signal.aborted) dest.end();
@@ -945,6 +957,8 @@ function slice_buffers_in_range(chunks, start, end) {
     }
     let pos = start;
     const buffers = [];
+    /** @type {Set<Function>} pool leases already attached to a slice in this call */
+    const leased = new Set();
     for (const chunk of chunks) {
         const part = chunk.parts[0];
         const part_range = range_utils.intersection(part.start, part.end, pos, end);
@@ -1006,6 +1020,17 @@ function slice_buffers_in_range(chunks, start, end) {
         const discard = chunk.data[DECODE_OUTPUT_DISCARD];
         if (typeof release === 'function') sliced[DECODE_OUTPUT_RELEASE] = release;
         if (typeof discard === 'function') sliced[DECODE_OUTPUT_DISCARD] = discard;
+        // Guard (review R1): one lease is once-only, so it must not back two slices. The first slice's
+        // write callback would return the buffer to the pool while the second is still queued. Not
+        // reachable today (one slice per chunk object, and the pool bypasses the chunk LRU), but if it
+        // happens, discard the lease now: the buffer never returns to the pool and GC frees it.
+        if (typeof release === 'function') {
+            if (leased.has(release)) {
+                if (typeof discard === 'function') discard();
+            } else {
+                leased.add(release);
+            }
+        }
         buffers.push({ start: part_range.start, end: part_range.end, data: sliced });
 
         if (pos >= end) break;
@@ -1078,3 +1103,5 @@ function _get_io_semaphore_size(size) {
 }
 
 module.exports = ObjectIO;
+// PERF TEST ONLY: exported for unit tests
+module.exports.slice_buffers_in_range = slice_buffers_in_range;

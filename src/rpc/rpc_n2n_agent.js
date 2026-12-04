@@ -82,8 +82,9 @@ class RpcN2NAgent extends EventEmitter {
             },
             tcp_transient_passive: false,
             tcp_simultaneous_open: false,
-            // PERF TEST ONLY: CONFIG_JS_N2N_TCP_TLS=false turns N2N TLS off on this endpoint
-            // (agents still follow system n2n_config). Default true preserves stock behavior.
+            // PERF TEST ONLY: CONFIG_JS_N2N_TCP_TLS=false turns N2N TLS off on this process.
+            // Agents get it from the core (nodes_monitor apply_n2n_config_overrides), so set the
+            // same env var on the core and the endpoints. Default true preserves stock behavior.
             tcp_tls: config.N2N_TCP_TLS !== false,
 
             // udp options
@@ -125,6 +126,14 @@ class RpcN2NAgent extends EventEmitter {
                 info: info
             })
         };
+
+        // PERF TEST ONLY (RHSTOR-9608 #1): the onread receive pool is set only on sockets this side
+        // connects (ice.js _connect_tcp_active_passive_pair). A socket accepted on our passive port
+        // gets no onread, so with the pool on we offer no passive TCP candidates and every N2N TCP
+        // connection is an active connect from here.
+        if (config.N2N_ONREAD_POOL === true && !this.n2n_config.tcp_tls) {
+            this.n2n_config.tcp_permanent_passive = false;
+        }
     }
 
     set_rpc_address(rpc_address) {
