@@ -18,6 +18,7 @@ const path = require('path');
 const config = require('../../../config');
 const P = require('../../util/promise');
 const { RPC_BUFFERS } = require('../../rpc/rpc_buffers');
+const block_read_buffer_pool = require('../../util/block_read_buffer_pool');
 const {
     get_block_data_path,
     get_block_meta_path,
@@ -253,10 +254,18 @@ class FsBlockDelegate {
 
     async _read_verified(agent_root, block_md) {
         const block_path = get_block_data_path(agent_root, block_md.id);
-        const loaded = await this._load_block_file(block_path);
+        // PERF PROTOTYPE: read into a pooled buffer when the size is known.
+        // Never released on errors here (see block_read_buffer_pool.js).
+        const pool = typeof block_md.size === 'number' ? block_read_buffer_pool.get_pool() : null;
+        const target = pool ? pool.get(block_md.size) : undefined;
+        const loaded = await this._load_block_file(block_path, target);
         const data = loaded && loaded.data;
         if (!Buffer.isBuffer(data)) {
             throw new DelegateReadError(REASONS.OTHER, new Error('block data is not a buffer'));
+        }
+        // with a caller buffer, stat.size is the valid length
+        if (target && (!loaded.stat || loaded.stat.size !== target.length)) {
+            throw new DelegateReadError(REASONS.SIZE_MISMATCH);
         }
         let stored_md = stored_md_from_xattr(loaded);
         if (!stored_md) stored_md = await this._read_meta_md(agent_root, block_md.id);
@@ -267,14 +276,14 @@ class FsBlockDelegate {
         return data;
     }
 
-    async _load_block_file(file_path) {
+    async _load_block_file(file_path, buffer) {
         try {
-            return await this._read_file(fs_context(), file_path, { read_xattr: true });
+            return await this._read_file(fs_context(), file_path, buffer ? { read_xattr: true, buffer } : { read_xattr: true });
         } catch (err) {
             if (!err || err.code !== 'ENOTSUP') throw classify_fs_error(err);
         }
         try {
-            return await this._read_file(fs_context(), file_path);
+            return await this._read_file(fs_context(), file_path, buffer ? { buffer } : undefined);
         } catch (err) {
             throw classify_fs_error(err);
         }

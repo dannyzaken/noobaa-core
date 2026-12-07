@@ -23,6 +23,7 @@ const system_store = require('../server/system_services/system_store').get_insta
 
 const { ChunkAPI } = require('./map_api_types');
 const { RpcError, RPC_BUFFERS } = require('../rpc');
+const block_read_buffer_pool = require('../util/block_read_buffer_pool');
 const FrameStream = require('../util/frame_stream'); // PERF TEST ONLY (onread receive pool)
 
 const RPC_BUFFERS_IOV = Symbol.for('nb_rpc_buffers_iov'); // PERF TEST ONLY
@@ -634,6 +635,9 @@ class MapClient {
                 await Promise.all(all_frags.map(frag => this.read_frag(frag, chunk)));
                 await this.decode_chunk(chunk);
             }
+            // PERF PROTOTYPE: decode succeeded, so pooled block read buffers (CephFS delegate)
+            // can go back to their pool. Error paths never release them (see block_read_buffer_pool.js).
+            if (!this.verification_mode) release_frag_buffers(all_frags);
 
             // verification mode will also read the parity frags and decode it
             // by adding the minimum number of data fragments needed
@@ -883,6 +887,21 @@ class MapClient {
         }
     }
 
+}
+
+
+/**
+ * PERF PROTOTYPE (RHSTOR-9608): after a successful decode the frag buffers are
+ * no longer needed (the decoder output is always a new buffer, see
+ * nb_bufs_detach), so pooled ones go back to the block read buffer pool.
+ * @param {nb.Frag[]} frags
+ */
+function release_frag_buffers(frags) {
+    for (const frag of frags) {
+        if (frag.data && block_read_buffer_pool.get_pool()?.release(frag.data)) {
+            frag.data = undefined;
+        }
+    }
 }
 
 exports.MapClient = MapClient;
