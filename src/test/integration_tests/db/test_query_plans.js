@@ -1067,11 +1067,6 @@ mocha.describe('md_store query plan verification', function() {
             () => md_store.find_objects_not_writable([reclaim_ids.obj._id]), [OBJ]);
     });
 
-    mocha.it('reclaim - find_parts_chunk_ids_of_objects', async function() {
-        await check('reclaim/find_parts_chunk_ids_of_objects',
-            () => md_store.find_parts_chunk_ids_of_objects([reclaim_ids.obj._id]), [PART]);
-    });
-
     mocha.it('reclaim - find_parts_referenced_chunk_ids', async function() {
         await check('reclaim/find_parts_referenced_chunk_ids',
             () => md_store.find_parts_referenced_chunk_ids([reclaim_ids.mapped_chunk._id]), [PART]);
@@ -1109,10 +1104,14 @@ mocha.describe('md_store query plan verification', function() {
             [CHUNK, BLOCK]);
     });
 
-    mocha.it('reclaim - delete_mappings_of_objects', async function() {
-        // runs last of the reclaim tests - it removes the fixtures above
-        await check('reclaim/delete_mappings_of_objects',
-            () => md_store.delete_mappings_of_objects([reclaim_ids.obj._id]), [PART, MPART]);
+    mocha.it('reclaim - release_mappings_of_objects', async function() {
+        // runs last of the reclaim tests - it removes the fixtures above.
+        // One transaction over three tables: the stamp reads the batch's
+        // parts through both partial indexes on obj and checks references
+        // through the live chunk index, and each DELETE on parts and on
+        // multiparts must hit its own partial index on obj.
+        await check('reclaim/release_mappings_of_objects',
+            () => md_store.release_mappings_of_objects([reclaim_ids.obj._id]), [PART, MPART, CHUNK]);
     });
 
     mocha.it('message queue - size and dequeue use the live index', async function() {

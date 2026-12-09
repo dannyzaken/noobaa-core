@@ -11,6 +11,7 @@ const assert = require('assert');
 
 const config = require('../../../../config');
 const MDStore = require('../../../server/object_services/md_store').MDStore;
+const db_client = require('../../../util/db_client');
 const map_deleter = require('../../../server/object_services/map_deleter');
 const map_server = require('../../../server/object_services/map_server');
 const { ObjectsReclaimer } = require('../../../server/bg_services/objects_reclaimer');
@@ -139,11 +140,8 @@ mocha.describe('objects reclaimer - batch', function() {
      * because it uses the singleton.
      */
     async function reclaim_mappings(store, obj_ids) {
-        const chunk_ids = await store.find_parts_chunk_ids_of_objects(obj_ids);
-        await store.delete_mappings_of_objects(obj_ids);
-        const unreferenced = await store.find_parts_unreferenced_chunk_ids(chunk_ids);
-        await store.stamp_chunks_pending_delete(unreferenced);
-        return { chunk_ids, unreferenced };
+        const stamped = await store.release_mappings_of_objects(obj_ids);
+        return { stamped };
     }
 
     async function read_chunk(chunk_id, store = md_store) {
@@ -219,9 +217,12 @@ mocha.describe('objects reclaimer - batch', function() {
             const first = await make_deleted_object({ chunk_id: shared._id });
             const second = await make_deleted_object({ chunk_id: shared._id });
 
-            const { chunk_ids } = await reclaim_mappings(md_store, [first.obj._id, second.obj._id]);
+            const { stamped } = await reclaim_mappings(md_store, [first.obj._id, second.obj._id]);
 
-            assert.strictEqual(chunk_ids.length, 1, 'the chunk is collected once, not once per object');
+            assert.strictEqual(stamped, 1,
+                'the chunk is queued once, not once per object - and it is queued at all: ' +
+                'the stamp runs while the batch\'s own parts still exist, so the reference ' +
+                'check must not count them');
             assert.ok((await read_chunk(shared._id)).pending_delete);
         });
 
@@ -241,10 +242,11 @@ mocha.describe('objects reclaimer - batch', function() {
         mocha.it('also removes mappings an earlier path had only soft-deleted', async function() {
             // An object can reach the reclaimer with some of its rows already
             // tombstoned - delete_object_parts soft-deletes them when a restore
-            // expires, for one. The batch delete is split in two statements so
-            // each half matches one of the two partial indexes on obj; this is
-            // the half that would be easy to forget, and forgetting it would
-            // leave the rows behind forever once the object is gone.
+            // expires, for one, and an older version's interrupted reclaim leaves
+            // the same state. The batch delete has one DELETE per state so each
+            // matches one of the two partial indexes on obj; this is the half
+            // that would be easy to forget, and forgetting it would leave the
+            // rows behind forever once the object is gone.
             const { obj: fixture, chunk } = await make_deleted_object();
             const obj = /** @type {nb.ObjectMD} */ (/** @type {unknown} */ (fixture));
             await md_store.delete_parts_of_object(obj);
@@ -257,18 +259,47 @@ mocha.describe('objects reclaimer - batch', function() {
             assert.deepStrictEqual((await md_store.find_deleted_parts_chunk_ids(obj)).map(String),
                 [String(chunk._id)], 'precondition: the part is tombstoned, not gone');
 
-            await md_store.delete_mappings_of_objects([obj._id]);
+            await reclaim_mappings(md_store, [obj._id]);
 
             assert.strictEqual((await md_store.find_deleted_parts_chunk_ids(obj)).length, 0,
                 'the tombstoned parts must be gone too');
             await assert.rejects(md_store.find_multipart_by_id(multipart_id),
                 'and the tombstoned multipart');
+            assert.ok((await read_chunk(chunk._id)).pending_delete,
+                'the chunk of a tombstoned part is queued too - that row was the last ' +
+                'record of the link, and the statement just deleted it');
         });
 
+        mocha.it('keeps the parts when the stamp fails - stamp and delete commit together',
+            async function() {
+                const { obj, chunk } = await make_deleted_object();
+                // make any write of pending_delete to the private chunks table fail
+                const constraint = `no_stamp_${Date.now().toString(36)}`;
+                const chunks_table = md_store._chunks.name;
+                await db_client.instance().executeSQL(
+                    `ALTER TABLE ${chunks_table} ADD CONSTRAINT ${constraint}` +
+                    ` CHECK (NOT data ? 'pending_delete') NOT VALID`, [], { preferred_pool: 'md' });
+                try {
+                    await assert.rejects(reclaim_mappings(md_store, [obj._id]));
+                } finally {
+                    await db_client.instance().executeSQL(
+                        `ALTER TABLE ${chunks_table} DROP CONSTRAINT ${constraint}`, [], { preferred_pool: 'md' });
+                }
+                assert.strictEqual((await md_store.find_all_parts_of_object(obj)).length, 1,
+                    'the failed stamp must roll the part delete back, or the retry finds ' +
+                    'nothing and the chunk is left with no parts and no stamp');
+                assert.ok(!(await read_chunk(chunk._id)).pending_delete);
+
+                // and the retry the next cycle makes completes the job
+                const { stamped } = await reclaim_mappings(md_store, [obj._id]);
+                assert.strictEqual(stamped, 1);
+                assert.ok((await read_chunk(chunk._id)).pending_delete);
+                assert.strictEqual((await md_store.find_all_parts_of_object(obj)).length, 0);
+            });
+
         mocha.it('handles an empty batch without touching the database', async function() {
-            const { chunk_ids, unreferenced } = await reclaim_mappings(md_store, []);
-            assert.deepStrictEqual(chunk_ids, []);
-            assert.deepStrictEqual(unreferenced, []);
+            const { stamped } = await reclaim_mappings(md_store, []);
+            assert.strictEqual(stamped, 0);
         });
 
         mocha.it('map_deleter stamps rather than deletes, on the per-object paths too',

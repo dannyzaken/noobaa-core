@@ -211,25 +211,19 @@ class ObjectsReclaimer {
     }
 
     /**
-     * Release the mappings of a batch of objects.
+     * Release the mappings of a batch of objects: queue the chunks that are
+     * losing their last part and hard-delete the parts and multiparts.
      *
-     * The chunk ids are read first because the part rows are the only record of
-     * which chunks an object used - once they are deleted the link is gone. If
-     * the process dies between the read and the stamp those chunks are left with
-     * no parts and nothing queuing them; the scrubber stamps partless chunks on
-     * its own pass, so they are picked up there rather than leaked.
+     * This is one transaction (see MDStore#release_mappings_of_objects). The part
+     * rows are the only record of which chunks an object used, so the delete and
+     * the stamp have to commit together - if they were separate, a failure in
+     * between would lose the link and leave those chunks to the scrubber.
      *
      * @param {nb.ID[]} obj_ids
      */
     async _reclaim_mappings(obj_ids) {
         if (!obj_ids.length) return;
-        const chunk_ids = await MDStore.instance().find_parts_chunk_ids_of_objects(obj_ids);
-        await MDStore.instance().delete_mappings_of_objects(obj_ids);
-        // Asked after the delete, so the answer is simply "does any part still
-        // point here" - a chunk shared with an object outside this batch keeps
-        // its remaining parts and stays put.
-        const unreferenced = await MDStore.instance().find_parts_unreferenced_chunk_ids(chunk_ids);
-        await MDStore.instance().stamp_chunks_pending_delete(unreferenced);
+        await MDStore.instance().release_mappings_of_objects(obj_ids);
     }
 
     /**

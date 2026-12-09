@@ -2050,14 +2050,11 @@ class MDStore {
     // flow is:
     //
     //   1. find_unreclaimed_objects      objects deleted longer than the grace
-    //   2. find_parts_chunk_ids_of_objects   which chunks they point at - read
-    //                                    this before deleting the parts, it is
-    //                                    the only place the link is recorded
-    //   3. delete_mappings_of_objects    hard-delete their parts and multiparts
-    //   4. find_parts_unreferenced_chunk_ids + stamp_chunks_pending_delete
-    //                                    queue the chunks that just lost their
-    //                                    last part
-    //   5. update_objects_by_ids         mark the objects reclaimed. The one
+    //   2. release_mappings_of_objects   queue the chunks that are losing
+    //                                    their last part, and hard-delete the
+    //                                    parts and multiparts - one
+    //                                    transaction, so it commits or fails whole
+    //   3. update_objects_by_ids         mark the objects reclaimed. The one
     //                                    step with no method of its own - it is
     //                                    a plain field update, shared with
     //                                    every other caller that sets a field
@@ -2065,68 +2062,89 @@ class MDStore {
     //
     // and then, independently of any batch, the chunk sweep:
     //
-    //   6. find_chunks_pending_delete    a page of queued chunks, oldest first
-    //   7. unstamp_chunks                any of them that has a part again
-    //   8. delete_stamped_chunks_and_blocks  the rest, once past the grace
+    //   4. find_chunks_pending_delete    a page of queued chunks, oldest first
+    //   5. unstamp_chunks                any of them that has a part again
+    //   6. delete_stamped_chunks_and_blocks  the rest, once past the grace
     //
-    // If the process dies between 2 and 4 the chunks are left with no parts and
-    // nothing queuing them. That is not a leak: the scrubber already stamps
-    // partless chunks (see map_builder), so they are picked up on its next pass.
+    // Step 2 is a single transaction on purpose. The part rows are the only
+    // record of which chunks an object used, so deleting them and queuing their
+    // chunks separately loses that link whenever anything fails in between, and
+    // only the scrubber's full pass would find those chunks again.
 
     /**
-     * Step 2: the chunks referenced by these objects' live parts.
+     * Step 2: release the mappings of a batch of objects - queue the chunks they
+     * are the last users of, and hard-delete their parts and multiparts.
      *
-     * Must run before delete_mappings_of_objects - once the part rows are gone
-     * there is nothing left that names the chunks.
+     * Everything runs in one transaction, so the stamp and the deletes commit
+     * together. The part rows are the only record of which chunks an object
+     * used; if the delete could commit without the stamp, a failure in between
+     * would lose that link and leave the chunks to the scrubber.
+     *
+     * The stamp goes first, while the parts still name their chunks - the batch
+     * transaction cannot carry a result from one statement to the next, so the
+     * chunk ids are read inside the stamp statement itself. For the same reason
+     * the reference check has to leave out the batch's own parts explicitly:
+     * they are still there when it runs, and would make every chunk look used.
+     *
+     * The chunk ids come from live and soft-deleted parts alike. An object that
+     * an earlier path (or an older version) tombstoned but never finished
+     * reclaiming has only its tombstones left to name its chunks.
+     *
+     * Rows are then hard-deleted, both states. Their object is gone, so nothing
+     * can read them, and tombstones would only leave db_cleaner to come back
+     * for them. Every part read and delete is split by state so it matches one
+     * of the two partial indexes on obj; a predicate spanning both states
+     * implies neither and would scan the table.
+     *
+     * Same guards as stamp_chunks_pending_delete: a chunk already queued keeps
+     * its stamp, so a re-run batch cannot push the clock forward, and dedup_key
+     * is dropped so no new upload can pick the chunk as a dedup target.
      *
      * @param {nb.ID[]} obj_ids
-     * @returns {Promise<nb.ID[]>}
+     * @param {Date} [now]
+     * @returns {Promise<number>} how many chunks this call queued
      */
-    async find_parts_chunk_ids_of_objects(obj_ids) {
-        if (!obj_ids || !obj_ids.length) return [];
-        const parts = await this._parts.find({
-            obj: { $in: obj_ids, $exists: true },
-            deleted: null,
-        }, {
-            projection: { _id: 0, chunk: 1 },
-        });
-        return db_client.instance().uniq_ids(parts, 'chunk');
-    }
+    async release_mappings_of_objects(obj_ids, now = new Date()) {
+        if (!obj_ids || !obj_ids.length) return 0;
+        const ids_sql = obj_ids.map(obj_id => escapeLiteral(String(obj_id))).join(', ');
+        const stamp_json = escapeLiteral(JSON.stringify({ pending_delete: now.toISOString() }));
+        const parts = this._parts.name;
+        const live = `(data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)`;
+        const of_batch = `data ? 'obj' AND data->>'obj' IN (${ids_sql})`;
 
-    /**
-     * Step 3: hard-delete the parts and multiparts of a batch of objects.
-     *
-     * These rows are deleted outright rather than soft-deleted. Their object is
-     * already gone, so there is nothing left that could read them, and leaving
-     * tombstones would only mean db_cleaner has to come back for them later.
-     *
-     * @param {nb.ID[]} obj_ids
-     */
-    async delete_mappings_of_objects(obj_ids) {
-        if (!obj_ids || !obj_ids.length) return;
-        dbg.log2('delete_mappings_of_objects: obj_ids', obj_ids.length);
-        await Promise.all([
-            this._delete_rows_of_objects(this._parts, obj_ids),
-            this._delete_rows_of_objects(this._multiparts, obj_ids),
-        ]);
-    }
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
 
-    /**
-     * Delete every row of these objects from a mapping table, live or already
-     * soft-deleted.
-     *
-     * Both parts and multiparts are indexed on obj by two *partial* indexes:
-     * one over the live rows and one over the soft-deleted ones. A single
-     * delete spanning both states implies neither index predicate, so postgres
-     * would have to scan the whole table. Splitting it in two gives each half
-     * a predicate that matches one index exactly.
-     *
-     * @param {nb.DBCollection} table
-     * @param {nb.ID[]} obj_ids
-     */
-    async _delete_rows_of_objects(table, obj_ids) {
-        await table.deleteMany({ obj: { $in: obj_ids, $exists: true }, deleted: null });
-        await table.deleteMany({ obj: { $in: obj_ids, $exists: true }, deleted: { $exists: true } });
+        // Hand-written: the selector language cannot express "the chunks of
+        // these parts that no part outside them still uses".
+        //
+        // `= ANY(ARRAY(...))`, not `IN (...)`: postgres ignores the expression
+        // stats of partial indexes, so `data->>'obj' IN` is estimated ~500x too
+        // high and IN gets a hash join over every live chunk (9s on 3.3M).
+        // ARRAY() runs the subquery first as an InitPlan, then the chunks are
+        // fetched by _id (60ms).
+        bulk.add_query(
+            `UPDATE ${this._chunks.name} c` +
+            ` SET data = (c.data - 'dedup_key') || ${stamp_json}::jsonb` +
+            ` WHERE c.data->>'_id' = ANY(ARRAY(` +
+            `SELECT data->>'chunk' FROM ${parts} WHERE ${of_batch} AND ${live}` +
+            ` UNION SELECT data->>'chunk' FROM ${parts} WHERE ${of_batch} AND data ? 'deleted'))` +
+            ` AND (c.data->'deleted' IS NULL OR c.data->'deleted' = 'null'::jsonb)` +
+            ` AND (c.data->'pending_delete' IS NULL OR c.data->'pending_delete' = 'null'::jsonb)` +
+            ` AND NOT EXISTS (SELECT 1 FROM ${parts} p` +
+            ` WHERE p.data ? 'chunk' AND p.data->>'chunk' = c.data->>'_id'` +
+            ` AND (p.data->'deleted' IS NULL OR p.data->'deleted' = 'null'::jsonb)` +
+            ` AND p.data->>'obj' NOT IN (${ids_sql}))`
+        );
+
+        for (const table of [this._parts, this._multiparts]) {
+            bulk.delete_many(table, { obj: { $in: obj_ids, $exists: true }, deleted: null });
+            bulk.delete_many(table, { obj: { $in: obj_ids, $exists: true }, deleted: { $exists: true } });
+        }
+
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('release_mappings_of_objects: bulk operation failed');
+        dbg.log1('release_mappings_of_objects: objects', obj_ids.length, 'chunks queued', res.nModified);
+        return res.nModified;
     }
 
 
@@ -2448,7 +2466,8 @@ class MDStore {
     }
 
     /**
-     * Step 4: queue chunks that lost their last part.
+     * Queue chunks that lost their last part - the per-object delete paths
+     * (map_deleter, map_builder). The batch flow does the same inside step 2.
      *
      * The chunk is not deleted here and its blocks stay readable - only
      * dedup_key is unset, which takes it out of find_chunks_by_dedup_key so no
@@ -2475,7 +2494,7 @@ class MDStore {
     }
 
     /**
-     * Step 6: a page of queued chunks, oldest stamp first.
+     * Step 4: a page of queued chunks, oldest stamp first.
      *
      * Reads the partial pending_delete index, which holds only the queued chunks,
      * so the sweep never looks at the live ones however big the table grows.
@@ -2497,7 +2516,7 @@ class MDStore {
     }
 
     /**
-     * Step 7: a chunk that has a part again leaves the queue, or every later
+     * Step 5: a chunk that has a part again leaves the queue, or every later
      * sweep would keep rescanning it. dedup_key is restored from digest, which
      * is what set it in the first place (see map_api_types), so the chunk can be
      * deduped against again.
@@ -2538,7 +2557,7 @@ class MDStore {
     }
 
     /**
-     * Step 8: delete the chunks whose grace has passed, and their blocks.
+     * Step 6: delete the chunks whose grace has passed, and their blocks.
      *
      * Both statements go in one transaction so a crash can never leave live
      * blocks hanging under a deleted chunk. The blocks are only marked here -
