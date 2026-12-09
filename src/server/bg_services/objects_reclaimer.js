@@ -37,8 +37,10 @@ class ObjectsReclaimer {
         // Two independent jobs per cycle. The second one drains the chunks that
         // earlier cycles queued, so it has to run even when there are no objects
         // left to reclaim.
-        const objects = await this.reclaim_deleted_objects();
-        const chunks = await this.sweep_pending_delete_chunks();
+        const [objects, chunks] = await Promise.all([
+            this.reclaim_deleted_objects(),
+            this.sweep_pending_delete_chunks(),
+        ]);
 
         const had_errors = objects.had_errors || chunks.had_errors;
         const had_work = objects.had_work || chunks.had_work;
