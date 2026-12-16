@@ -85,7 +85,7 @@ function decode_output_pool_release(buf) {
 // so the perf team can check that the env vars took effect.
 if (config.GC_STATS || config.RPC_IOV_BUFFERS || config.N2N_ONREAD_POOL || config.N2N_TCP_TLS === false ||
     config.DECODE_OUTPUT_POOL || config.IO_DECODE_OUTPUT_WRITER || config.IO_CHUNK_READ_CACHE_BYPASS ||
-    config.IO_POOL_POISON) {
+    config.IO_POOL_POISON || config.BLOCK_STORE_FS_DELEGATE_READ || config.BLOCK_READ_BUFFER_POOL) {
     dbg.log0('IO_SWITCHES', JSON.stringify({
         tls: config.N2N_TCP_TLS,
         iov: config.RPC_IOV_BUFFERS,
@@ -95,6 +95,11 @@ if (config.GC_STATS || config.RPC_IOV_BUFFERS || config.N2N_ONREAD_POOL || confi
         cache_bypass: config.IO_CHUNK_READ_CACHE_BYPASS || config.DECODE_OUTPUT_POOL,
         poison: config.IO_POOL_POISON,
         gc_stats: config.GC_STATS,
+        // PERF PROTOTYPE: CephFS delegate read path
+        fs_delegate: config.BLOCK_STORE_FS_DELEGATE_READ && Boolean(config.BLOCK_STORE_FS_DELEGATE_ROOT),
+        fs_delegate_root: config.BLOCK_STORE_FS_DELEGATE_ROOT || undefined,
+        fs_delegate_verify_digest: config.BLOCK_STORE_FS_DELEGATE_VERIFY_DIGEST,
+        read_pool: config.BLOCK_READ_BUFFER_POOL,
     }));
 }
 
