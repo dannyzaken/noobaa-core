@@ -732,6 +732,9 @@ class ObjectIO {
     read_object_stream(params) {
         params.start = Number(params.start) || 0;
         params.end = params.end === undefined ? params.object_md.size : Math.min(params.end, params.object_md.size);
+        // PERF PROTOTYPE (RHSTOR-9608): bounded read-ahead of whole windows, see _read_object_stream_ahead
+        const read_ahead = Number(config.IO_READ_AHEAD_WINDOWS) || 0;
+        if (read_ahead > 0) return this._read_object_stream_ahead(params, read_ahead);
         const reader = new ObjectReadable(params.start, requested_size => {
             if (reader.closed) {
                 dbg.log1('READ reader closed', reader.pos);
@@ -832,6 +835,144 @@ class ObjectIO {
         return reader;
     }
 
+
+    /**
+     * PERF PROTOTYPE (RHSTOR-9608, CONFIG_JS_IO_READ_AHEAD_WINDOWS=k > 0): read_object_stream
+     * with a bounded read-ahead.
+     *
+     * Stock read_object_stream reads one window (IO_OBJECT_RANGE_ALIGN bytes) per _read() call,
+     * and the stream calls _read() again only after the consumer drained the buffer below its
+     * highWaterMark. So a GET has at most one window in flight, and the next one starts only
+     * when the client has nearly caught up: each GET waits for every window's full read latency
+     * in turn. That makes a single GET latency-bound.
+     *
+     * Here the object is split into fixed windows (window = params.watermark ||
+     * IO_OBJECT_RANGE_ALIGN), and up to 1 + k windows are read concurrently: the one the
+     * consumer is waiting for plus k after it.
+     *   - Each window is one read_object() call inside its own _io_buffers_sem permit, the same
+     *     accounting as stock (the permit covers the read; the finished buffers wait outside it,
+     *     as stock pending buffers do). A stream therefore holds at most (1 + k) windows of
+     *     buffers beyond the stream's own buffer.
+     *   - Windows finish in any order but are pushed strictly in order: _read() always takes the
+     *     head of the queue, waits for it if needed, moves its buffers to reader.pending, and
+     *     tops the queue up again.
+     *   - An error in a window is raised when the consumer reaches that window, after all the
+     *     data before it (the stream fails at the same byte as stock would).
+     *   - On destroy (client abort), windows that have not started reading (still waiting for
+     *     a semaphore permit) skip the read; windows already reading finish and their buffers are
+     *     dropped (left to GC). Nothing is pushed after destroy.
+     * The decode output pool is never used here (allow_decode_output_pool: false, as in the stock
+     * stream); the block read buffer pool is unaffected (it is released inside read_object).
+     * The stock video tail prefetch is not done in this mode.
+     *
+     * @param {ReadParams} params with start/end already normalized
+     * @param {number} read_ahead k, the number of windows to read beyond the current one
+     * @returns {ObjectReadable}
+     */
+    _read_object_stream_ahead(params, read_ahead) {
+        const window_size = params.watermark || config.IO_OBJECT_RANGE_ALIGN;
+        /**
+         * @typedef {{ start: number, end: number, cancelled: boolean, done: boolean,
+         *      buffers?: Buffer[], err?: Error, promise: Promise<void> }} ReadWindow
+         */
+        /** @type {ReadWindow[]} windows in object order, head = the next one to push */
+        const windows = [];
+        let next_start = params.start;
+        let destroyed = false;
+
+        // one window: read it inside its own semaphore permit, resolve missing parts, keep the
+        // result on the window object. Never rejects (errors are stored for in-order delivery).
+        const start_window = () => {
+            const requested_end = Math.min(params.end, next_start + window_size);
+            const { chunks: prefetched_chunks, effective_end } =
+                _take_prefetched_chunks_for_range(params.object_md, next_start, requested_end);
+            /** @type {ReadWindow} */
+            const w = { start: next_start, end: effective_end, cancelled: false, done: false, promise: undefined };
+            next_start = effective_end;
+            w.promise = this._io_buffers_sem.surround_count(_get_io_semaphore_size(w.end - w.start), async () => {
+                if (w.cancelled) return;
+                const buffers = await this.read_object({
+                    ...params,
+                    start: w.start,
+                    end: w.end,
+                    prefetched_chunks,
+                    allow_decode_output_pool: false,
+                });
+                const out = [];
+                for (const buffer of buffers || []) {
+                    if (buffer.data) {
+                        out.push(buffer.data);
+                    } else {
+                        if (!params.missing_part_getter) {
+                            throw new Error('missing_part_getter not set for getting missing part');
+                        }
+                        const missing_buf = await params.missing_part_getter(buffer.start, buffer.end);
+                        if (!missing_buf || missing_buf.length === 0) {
+                            throw new Error('missing buffer should not be empty');
+                        }
+                        out.push(missing_buf);
+                    }
+                }
+                w.buffers = out;
+            }).then(
+                () => { w.done = true; },
+                err => {
+                    this._handle_semaphore_errors(params.client, err);
+                    w.err = err;
+                    w.done = true;
+                },
+            );
+            windows.push(w);
+        };
+
+        // keep the head window plus up to read_ahead windows after it in flight
+        const top_up = () => {
+            if (destroyed) return;
+            while (windows.length < 1 + read_ahead && next_start < params.end) start_window();
+        };
+
+        const reader = new ObjectReadable(params.start, async () => {
+            if (destroyed || reader.closed) return;
+            if (reader.pending.length) {
+                reader.push(reader.pending.shift());
+                return;
+            }
+            top_up();
+            const w = windows[0];
+            if (!w) {
+                reader.push(null); // all windows delivered
+                return;
+            }
+            if (!w.done) await w.promise;
+            if (destroyed) return; // destroyed while waiting: drop the result
+            windows.shift();
+            top_up();
+            if (w.err) {
+                dbg.error('READ reader error', w.err.stack || w.err);
+                reader.destroy(w.err);
+                return;
+            }
+            if (!w.buffers || !w.buffers.length) {
+                reader.push(null); // nothing more to read (same as stock on an empty result)
+                return;
+            }
+            for (const b of w.buffers) {
+                reader.pos += b.length;
+                reader.pending.push(b);
+            }
+            dbg.log1('READ reader pos (read-ahead)', reader.pos, 'windows in flight', windows.length);
+            reader.push(reader.pending.shift());
+        }, window_size);
+
+        reader._destroy = (err, callback) => {
+            destroyed = true;
+            for (const w of windows) w.cancelled = true;
+            windows.length = 0;
+            reader.pending = [];
+            callback(err);
+        };
+        return reader;
+    }
 
     /**
      *

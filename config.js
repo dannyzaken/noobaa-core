@@ -369,6 +369,12 @@ config.IO_STREAM_SPLIT_SIZE = 32 * 1024 * 1024;
 config.IO_STREAM_SEMAPHORE_SIZE_CAP = config.IO_STREAM_SPLIT_SIZE * 8;
 config.IO_STREAM_MINIMAL_SIZE_LOCK = 1 * 1024 * 1024;
 config.IO_OBJECT_RANGE_ALIGN = 32 * 1024 * 1024;
+// PERF PROTOTYPE (RHSTOR-9608): number of IO_OBJECT_RANGE_ALIGN windows that
+// read_object_stream reads ahead of the one the consumer is waiting for
+// (ObjectIO._read_object_stream_ahead). 0 = stock: one window in flight per stream.
+// Each window holds its own IO semaphore permit while it reads, so the memory
+// in flight per stream grows to (1 + k) windows.
+config.IO_READ_AHEAD_WINDOWS = 0;
 config.IO_STREAM_SEMAPHORE_TIMEOUT = 120 * 1000;
 config.VIDEO_READ_STREAM_PRE_FETCH_LOAD_CAP = 5 * 1000;
 config.IO_SEMAPHORE_CAP = Math.max(
