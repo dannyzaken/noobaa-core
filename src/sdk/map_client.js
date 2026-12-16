@@ -31,13 +31,15 @@ const FrameStream = require('../util/frame_stream');
 
 // PERF PROTOTYPE (RHSTOR-9608): read lazily, so tests can flip the switch.
 const n2n_onread_pool = () => config.N2N_ONREAD_POOL === true;
+const read_skip_digests = () => config.IO_READ_SKIP_DIGESTS === true;
 
 // PERF PROTOTYPE (RHSTOR-9608): one startup line per endpoint process with the
 // effective read-path switches, whenever any of them is not stock, so a tester can
 // check with `oc logs ... | grep IO_SWITCHES` that the env vars took effect.
 if (config.GC_STATS || config.RPC_IOV_BUFFERS || config.N2N_ONREAD_POOL || config.N2N_TCP_TLS === false ||
     config.DECODE_OUTPUT_POOL || config.IO_DECODE_OUTPUT_WRITER || config.IO_CHUNK_READ_CACHE_BYPASS ||
-    config.IO_POOL_POISON || config.BLOCK_STORE_FS_DELEGATE_READ || config.BLOCK_READ_BUFFER_POOL) {
+    config.IO_POOL_POISON || config.BLOCK_STORE_FS_DELEGATE_READ || config.BLOCK_READ_BUFFER_POOL ||
+    config.IO_READ_SKIP_DIGESTS || config.IO_READ_BLOCK_TEST_MODE) {
     dbg.log0('IO_SWITCHES', JSON.stringify({
         // N2N_TCP_TLS and N2N_ONREAD_POOL act only on the ICE transport; on WSS they are
         // logged as null so the line shows what is really in effect
@@ -54,6 +56,8 @@ if (config.GC_STATS || config.RPC_IOV_BUFFERS || config.N2N_ONREAD_POOL || confi
         read_pool: config.BLOCK_READ_BUFFER_POOL,
         poison: config.IO_POOL_POISON,
         gc_stats: config.GC_STATS,
+        skip_digests: config.IO_READ_SKIP_DIGESTS,
+        test_mode: config.IO_READ_BLOCK_TEST_MODE || undefined,
     }));
 }
 
@@ -148,8 +152,9 @@ const test_local_store_by_node = new Map();
  * @param {nb.Block} block
  * @param {nb.BlockMD} block_md
  * @param {() => Promise<any>} rpc_read
+ * @param {boolean} [skip_digest] IO_READ_SKIP_DIGESTS: 'local' passes it to BlockStoreFs
  */
-async function read_block_test_mode(block, block_md, rpc_read) {
+async function read_block_test_mode(block, block_md, rpc_read, skip_digest = false) {
     const mode = config.IO_READ_BLOCK_TEST_MODE;
     test_stats.calls += 1;
     if (!test_stats_timer && config.IO_READ_BLOCK_TEST_LOG_INTERVAL > 0) {
@@ -164,7 +169,7 @@ async function read_block_test_mode(block, block_md, rpc_read) {
         if (mode === 'memo') {
             res = await read_block_test_memo(block_md, rpc_read);
         } else if (mode === 'local') {
-            res = await read_block_test_local(block, block_md);
+            res = await read_block_test_local(block, block_md, skip_digest);
         } else {
             throw new Error(`IO_READ_BLOCK_TEST_MODE: unknown mode ${mode}`);
         }
@@ -231,7 +236,7 @@ async function read_block_test_memo(block_md, rpc_read) {
  * @param {nb.Block} block
  * @param {nb.BlockMD} block_md
  */
-async function read_block_test_local(block, block_md) {
+async function read_block_test_local(block, block_md, skip_digest = false) {
     const node_id = String(block.node_id);
     let store_promise = test_local_store_by_node.get(node_id);
     if (!store_promise) {
@@ -241,7 +246,7 @@ async function read_block_test_local(block, block_md) {
     }
     const store = await store_promise;
     test_stats.local_reads += 1;
-    return store.read_block({ rpc_params: { block_md } });
+    return store.read_block({ rpc_params: skip_digest ? { block_md, skip_digest } : { block_md } });
 }
 
 /**
@@ -721,6 +726,10 @@ class MapClient {
             decode_output_pool.get_pool() : null;
         const out = pool ? pool.get(chunk.size) : undefined;
         if (out) /** @type {any} */ (chunk).decode_output = out;
+        // PERF PROTOTYPE (RHSTOR-9608, IO_READ_SKIP_DIGESTS): the native decoder skips the
+        // chunk and frag digests. Never in verification mode, which exists to check them.
+        const skip_digests = read_skip_digests() && !this.verification_mode;
+        if (skip_digests) /** @type {any} */ (chunk).skip_digests = true;
         try {
             await new Promise((resolve, reject) =>
                 nb_native().chunk_coder('dec', chunk, err => (err ? reject(err) : resolve()))
@@ -734,6 +743,7 @@ class MapClient {
             throw err;
         } finally {
             if (out) delete /** @type {any} */ (chunk).decode_output;
+            if (skip_digests) delete /** @type {any} */ (chunk).skip_digests;
         }
         if (out) {
             if (chunk.data === out) {
@@ -807,6 +817,8 @@ class MapClient {
 
                 const rpc_read = () => block_store_client.read_block(this.rpc_client, {
                     block_md,
+                    // PERF PROTOTYPE (RHSTOR-9608, IO_READ_SKIP_DIGESTS): the agent skips the block data digest
+                    ...(read_skip_digests() && !this.verification_mode ? { skip_digest: true } : undefined),
                 }, {
                     address: block.address,
                     timeout: config.IO_READ_BLOCK_TIMEOUT,
@@ -814,7 +826,8 @@ class MapClient {
                 });
                 // PERF PROTOTYPE (RHSTOR-9608): IO_READ_BLOCK_TEST_MODE replaces the transport only
                 const res = config.IO_READ_BLOCK_TEST_MODE ?
-                    await read_block_test_mode(block, block_md, rpc_read) :
+                    await read_block_test_mode(block, block_md, rpc_read,
+                        read_skip_digests() && !this.verification_mode) :
                     await rpc_read();
 
                 // PERF PROTOTYPE (RHSTOR-9608, RPC_IOV_BUFFERS): return the received slices

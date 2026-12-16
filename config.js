@@ -436,6 +436,15 @@ config.IO_READ_BLOCK_TEST_LOCAL_ROOTS = '';
 // log the test mode counters every N ms (0 = never)
 config.IO_READ_BLOCK_TEST_LOG_INTERVAL = 30 * 1000;
 
+// PERF PROTOTYPE (RHSTOR-9608): skip all digest checks on the read path (endpoint env only).
+// Endpoint: the native decoder skips the chunk digest (sha384) and the frag digests (sha1).
+// Agents: read_block skips the block data digest (sha1); the endpoint asks per request.
+// The CephFS delegate has its own switch: set BLOCK_STORE_FS_DELEGATE_VERIFY_DIGEST=false
+// too, or the delegate still hashes every block on the endpoint.
+// WARNING: the AES-GCM auth tag is not stored, so with this on, reads have NO integrity
+// check at all. Measurement only, to price the digests. Default off.
+config.IO_READ_SKIP_DIGESTS = false;
+
 config.ALLOCATE_RETRY_DELAY_MS = 500;
 
 config.IO_WRITE_BLOCK_RETRIES = 5;

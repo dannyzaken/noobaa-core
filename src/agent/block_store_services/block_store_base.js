@@ -13,6 +13,10 @@ const KeysLock = require('../../util/keys_lock');
 const time_utils = require('../../util/time_utils');
 const { RpcError, RPC_BUFFERS } = require('../../rpc');
 const { get_block_internal_dir } = require('./block_store_path');
+// PERF PROTOTYPE (RHSTOR-9608, IO_READ_SKIP_DIGESTS on the endpoint): marks a read_block
+// request whose block data digest should not be computed. A symbol, so it is never
+// encoded into the RPC reply.
+const SKIP_DIGEST = Symbol('skip_digest');
 
 function _new_monitring_stats() {
     return {
@@ -134,6 +138,12 @@ class BlockStoreBase {
 
     async read_block(req) {
         const block_md = req.rpc_params.block_md;
+        // PERF PROTOTYPE (RHSTOR-9608): the block cache loader below receives this same
+        // block_md object on a cache miss, which is how the flag reaches the verify step.
+        // Caveat: the block cache verifies only on load, so a block loaded by a skip request
+        // is later served unchecked to requests without the flag too. The switch is meant to
+        // be on for all endpoints or for none.
+        if (req.rpc_params.skip_digest === true) block_md[SKIP_DIGEST] = true;
         dbg.log1('read_block', block_md.id, 'node', this.node_name);
         // must clone before returning to rpc encoding
         // since it mutates the object for encoding buffers
@@ -159,7 +169,7 @@ class BlockStoreBase {
     async _read_block_and_verify(block_md) {
         const block = await this._read_block(block_md);
         this._update_read_stats(block.data.length);
-        this._verify_block(block_md, block.data, block.block_md);
+        this._verify_block(block_md, block.data, block.block_md, block_md[SKIP_DIGEST] === true);
         return block;
     }
 
@@ -332,8 +342,9 @@ class BlockStoreBase {
      * @param {nb.BlockMD} block_md
      * @param {Buffer} data
      * @param {nb.BlockMD} [block_md_from_store]
+     * @param {boolean} [skip_data_digest] PERF PROTOTYPE: check the block md only, not the data digest
      */
-    _verify_block(block_md, data, block_md_from_store) {
+    _verify_block(block_md, data, block_md_from_store, skip_data_digest) {
         // verify block md from store match
         if (block_md_from_store) {
             if (block_md_from_store.id !== block_md.id ||
@@ -349,7 +360,7 @@ class BlockStoreBase {
             }
 
             // verify data digest
-            if (block_md.digest_type) {
+            if (block_md.digest_type && !skip_data_digest) {
                 const digest_b64 = crypto.createHash(block_md.digest_type).update(data).digest('base64');
                 if (digest_b64 !== block_md.digest_b64) {
                     throw new RpcError('TAMPERING', 'Block digest mismatch ' + block_md.id);

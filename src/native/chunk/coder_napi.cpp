@@ -199,6 +199,19 @@ _nb_coder_load_chunk(
 
     } else if (chunk->coder == NB_Coder_Type::DECODER) {
 
+        // PERF PROTOTYPE (RHSTOR-9608, IO_READ_SKIP_DIGESTS): chunk.skip_digests === true skips
+        // the chunk digest (sha384) and the frag digests (sha1) for this decode only. An empty
+        // digest type already means "no digest" in coder.cpp, so clearing the two names is enough.
+        // napi_get_value_bool leaves skip_digests false for undefined or non-boolean values.
+        napi_value v_skip_digests = 0;
+        bool skip_digests = false;
+        napi_get_named_property(env, v_chunk, "skip_digests", &v_skip_digests);
+        napi_get_value_bool(env, v_skip_digests, &skip_digests);
+        if (skip_digests) {
+            chunk->digest_type[0] = 0;
+            chunk->frag_digest_type[0] = 0;
+        }
+
         // PERF PROTOTYPE (#3): borrow optional JS-owned decode_output Buffer.
         // Keep a strong napi_ref to the Buffer itself across async work (not via mutable chunk props).
         napi_value v_decode_output = 0;

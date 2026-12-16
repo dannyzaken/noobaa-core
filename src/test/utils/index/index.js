@@ -25,6 +25,7 @@ require('../../unit_tests/util_functions_tests/test_rpc');
 require('../../unit_tests/util_functions_tests/test_n2n_switches');
 require('../../unit_tests/util_functions_tests/test_frame_stream_onread_pool');
 require('../../unit_tests/util_functions_tests/test_rpc_iov_buffers');
+require('../../unit_tests/util_functions_tests/test_read_skip_digests');
 require('../../unit_tests/util_functions_tests/test_semaphore');
 require('../../unit_tests/util_functions_tests/test_message_queue');
 require('../../unit_tests/util_functions_tests/test_bg_task_executor');

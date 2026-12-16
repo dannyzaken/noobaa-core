@@ -186,6 +186,9 @@ module.exports = {
                     block_md: {
                         $ref: 'common_api#/definitions/block_md'
                     },
+                    // PERF PROTOTYPE (RHSTOR-9608, IO_READ_SKIP_DIGESTS on the endpoint):
+                    // the agent skips the sha1 of the block data for this request
+                    skip_digest: { type: 'boolean' },
                 },
             },
             reply: {
