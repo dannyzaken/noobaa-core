@@ -22,6 +22,7 @@ require('../../unit_tests/util_functions_tests/test_prefetch');
 require('../../unit_tests/util_functions_tests/test_promise_utils');
 require('../../unit_tests/util_functions_tests/test_background_scheduler');
 require('../../unit_tests/util_functions_tests/test_rpc');
+require('../../unit_tests/util_functions_tests/test_n2n_switches');
 require('../../unit_tests/util_functions_tests/test_semaphore');
 require('../../unit_tests/util_functions_tests/test_message_queue');
 require('../../unit_tests/util_functions_tests/test_bg_task_executor');

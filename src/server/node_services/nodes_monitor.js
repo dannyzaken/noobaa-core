@@ -1146,6 +1146,7 @@ class NodesMonitor extends EventEmitter {
                     port: config.MONGO_AGENTS_N2N_PORT
                 };
             }
+            apply_n2n_config_overrides(n2n_config);
             if (!_.isEqual(n2n_config, item.agent_info.n2n_config)) {
                 rpc_config.n2n_config = n2n_config;
             }
@@ -3246,6 +3247,26 @@ function progress_by_time(time, now) {
     ));
 }
 
+/**
+ * PERF PROTOTYPE (RHSTOR-9608): apply env-only N2N overrides to the per-agent n2n_config
+ * that _update_rpc_config pushes to each agent.
+ *
+ * CONFIG_JS_N2N_TCP_TLS=false on the core turns ICE TCP TLS off on every agent. The
+ * system's n2n_config in the DB is never changed: n2n_config here is a per-agent copy
+ * (built with _.cloneDeep above). It is pushed to the agent and then stored in that
+ * node's record (_.extend(item.node, rpc_config) below), like any pushed n2n_config.
+ * After removing the env var and restarting the core, the next _update_rpc_config sees
+ * the difference and pushes tcp_tls=true again. The endpoints need the same env var
+ * (rpc_n2n_agent reads it for their own side of the connection).
+ *
+ * @param {Object} n2n_config the per-agent copy, never the system's n2n_config
+ * @returns {Object} the same object
+ */
+function apply_n2n_config_overrides(n2n_config) {
+    if (config.N2N_TCP_TLS === false) n2n_config.tcp_tls = false;
+    return n2n_config;
+}
+
 function is_localhost(address) {
     const addr_url = url.parse(address);
     return net_utils.is_localhost(addr_url.hostname);
@@ -3253,3 +3274,4 @@ function is_localhost(address) {
 
 // EXPORTS
 exports.NodesMonitor = NodesMonitor;
+exports.apply_n2n_config_overrides = apply_n2n_config_overrides;

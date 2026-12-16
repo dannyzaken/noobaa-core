@@ -188,6 +188,17 @@ config.N2N_OFFER_INTERNAL = false;
 // All agents and core n2n clients must use the same value (no mixed wire protocol).
 config.ROLLBACK_N2N_TO_ICE = process.env.ROLLBACK_N2N_TO_ICE === 'true';
 
+// PERF PROTOTYPE (RHSTOR-9608): N2N TLS switch for the ICE transport only
+// (ROLLBACK_N2N_TO_ICE=true). false = plain TCP between endpoints and agents.
+// Set the same value on the core (it pushes it to every agent in n2n_config,
+// see nodes_monitor apply_n2n_config_overrides) and on the endpoints: both ends
+// of an N2N TCP connection must agree, or block reads fail. The system n2n_config
+// in the DB is never changed (the node records keep the last value pushed to each
+// agent), so removing the env var and restarting the core pushes TLS on again.
+// The WSS transport (the default since ICE was replaced) has its own TLS switch
+// in a separate PR ("Allow disabling TLS for N2N traffic").
+config.N2N_TCP_TLS = true;
+
 /////////////////////
 // ENDPOINT CONFIG //
 /////////////////////

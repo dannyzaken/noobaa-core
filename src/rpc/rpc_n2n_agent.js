@@ -111,7 +111,10 @@ class RpcN2NAgent extends EventEmitter {
             },
             tcp_transient_passive: false,
             tcp_simultaneous_open: false,
-            tcp_tls: true,
+            // PERF PROTOTYPE (RHSTOR-9608): CONFIG_JS_N2N_TCP_TLS=false turns ICE TCP TLS
+            // off on this process. Agents get the value from the core (nodes_monitor
+            // apply_n2n_config_overrides), so the core and the endpoints need the same env var.
+            tcp_tls: config.N2N_TCP_TLS !== false,
 
             // udp options (used by ICE when ENABLE_N2N_UDP, ignored by WSS)
             udp_port: true,
