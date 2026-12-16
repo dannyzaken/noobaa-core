@@ -15,6 +15,7 @@ const { RPC_BUFFERS, RpcError } = require('../../rpc');
 const { get_block_internal_dir } = require('../../agent/block_store_services/block_store_base');
 const util = require('util');
 const cloud_utils = require('../../util/cloud_utils');
+const fs_delegate = require('./block_store_fs_delegate');
 
 
 const block_store_info_cache = new LRUCache({
@@ -61,6 +62,17 @@ class BlockStoreClient {
                 return this._delegate_read_block_azure(rpc_client, params, options);
             case 'BLOCK_STORE_GOOGLE':
                 return this._delegate_read_block_google(rpc_client, params, options);
+            case 'BLOCK_STORE_FS':
+                // PERF PROTOTYPE: direct read from the shared mount. Flags default
+                // off, and any delegate error falls back to the agent RPC.
+                if (fs_delegate.is_read_enabled()) {
+                    return fs_delegate.read_with_rpc_fallback(
+                        block_md,
+                        () => rpc_client.block_store.read_block(params, options),
+                        options,
+                    );
+                }
+                return rpc_client.block_store.read_block(params, options);
             default:
                 return rpc_client.block_store.read_block(params, options);
         }
