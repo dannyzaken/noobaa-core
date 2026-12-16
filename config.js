@@ -198,6 +198,12 @@ config.ROLLBACK_N2N_TO_ICE = process.env.ROLLBACK_N2N_TO_ICE === 'true';
 // The WSS transport (the default since ICE was replaced) has its own TLS switch
 // in a separate PR ("Allow disabling TLS for N2N traffic").
 config.N2N_TCP_TLS = true;
+// PERF PROTOTYPE (RHSTOR-9608): on the endpoint, read N2N frames straight into
+// pooled buffers (net.connect({ onread }), see FrameStream.onread_options),
+// instead of one new 64 KiB buffer per socket read plus a 4 MiB join per block.
+// Needs N2N_TCP_TLS=false: Node ignores onread on a TLS-wrapped socket.
+// ICE transport only (ROLLBACK_N2N_TO_ICE=true). Default off.
+config.N2N_ONREAD_POOL = false;
 
 /////////////////////
 // ENDPOINT CONFIG //

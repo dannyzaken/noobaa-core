@@ -25,6 +25,10 @@ const { ChunkAPI } = require('./map_api_types');
 const { RpcError, RPC_BUFFERS } = require('../rpc');
 const block_read_buffer_pool = require('../util/block_read_buffer_pool');
 const decode_output_pool = require('../util/decode_output_pool');
+const FrameStream = require('../util/frame_stream');
+
+// PERF PROTOTYPE (RHSTOR-9608): read lazily, so tests can flip the switch.
+const n2n_onread_pool = () => config.N2N_ONREAD_POOL === true;
 
 // semphores global to the client
 const block_write_sem_global = new semaphore.Semaphore(config.IO_WRITE_CONCURRENCY_GLOBAL);
@@ -458,6 +462,20 @@ class MapClient {
 
     async read_chunk_data(chunk) {
         const all_frags = chunk.frags;
+        try {
+            await this._read_chunk_data(chunk, all_frags);
+        } finally {
+            // PERF PROTOTYPE (RHSTOR-9608, N2N_ONREAD_POOL): frag buffers that the N2N socket
+            // received straight into pooled memory go back to the receive pool here, once the
+            // decode (and any retry) is done with them. Unlike the block read buffer pool, this is
+            // safe on error paths too: a frame buffer is complete before it is handed to the RPC
+            // layer, and the socket never writes into it again, so no read can still be in flight.
+            // Verification mode compares buffers after decode, so it keeps them.
+            if (n2n_onread_pool() && !this.verification_mode) release_frag_input_buffers(all_frags);
+        }
+    }
+
+    async _read_chunk_data(chunk, all_frags) {
         const data_frags = all_frags.filter(frag => frag.data_index >= 0);
 
         // start by reading from the data fragments of the chunk
@@ -731,6 +749,30 @@ function release_frag_buffers(frags) {
         if (frag.data && block_read_buffer_pool.get_pool()?.release(frag.data)) {
             frag.data = undefined;
         }
+    }
+}
+
+/**
+ * PERF PROTOTYPE (RHSTOR-9608, N2N_ONREAD_POOL): return frag input buffers that came from
+ * the N2N on-read receive pool (FrameStream.pool) after the decode is done with them.
+ *
+ * frag.data can be one Buffer, or an array of slices when RPC_IOV_BUFFERS is on. Each
+ * slice is a view on the pooled frame buffer; FrameStream.pool.release() resolves the
+ * view to its ArrayBuffer and returns it at most once, and ignores buffers that are not
+ * from the pool, so calling it for every frag is safe. frag.data is cleared either way,
+ * so nothing keeps a view on memory that the pool may hand out again.
+ * @param {nb.Frag[]} frags
+ */
+function release_frag_input_buffers(frags) {
+    for (const frag of frags) {
+        const d = frag.data;
+        if (!d) continue;
+        if (Array.isArray(d)) {
+            for (const b of d) FrameStream.pool.release(b);
+        } else {
+            FrameStream.pool.release(d);
+        }
+        frag.data = undefined;
     }
 }
 

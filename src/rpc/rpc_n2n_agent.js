@@ -161,6 +161,15 @@ class RpcN2NAgent extends EventEmitter {
             })
         };
 
+        // PERF PROTOTYPE (RHSTOR-9608, N2N_ONREAD_POOL): onread is set only on sockets this
+        // side connects (ice.js _connect_tcp_active_passive_pair). A socket accepted on our
+        // passive port comes from server.on('connection') and has no onread, so with the pool
+        // on we offer no passive TCP candidates: every N2N TCP connection is then an active
+        // connect from this process and gets the pooled receive path.
+        if (config.N2N_ONREAD_POOL === true && !this.n2n_config.tcp_tls) {
+            this.n2n_config.tcp_permanent_passive = false;
+        }
+
         dbg.log0('N2N AGENT ROLLBACK_N2N_TO_ICE', config.ROLLBACK_N2N_TO_ICE);
     }
 
