@@ -8,6 +8,7 @@ const http_utils = require('../../../util/http_utils');
 const rdma_utils = require('../../../util/rdma_utils');
 const { throw_if_restore_incomplete } = require('../../../util/deep_archive_utils');
 const config = require('../../../../config');
+const decode_output_pool = require('../../../util/decode_output_pool');
 
 /* eslint-disable max-statements */
 
@@ -131,6 +132,9 @@ async function get_object(req, res) {
         end: params.end,
         content_length: req.headers['content-length'],
     });
+    // PERF PROTOTYPE (RHSTOR-9608): pooled decode output needs the writer that
+    // releases each buffer after its res.write callback.
+    if (config.DECODE_OUTPUT_POOL || config.IO_DECODE_OUTPUT_WRITER) params.decode_output_writer = true;
     const read_stream = await req.object_sdk.read_object_stream(params, res);
     if (read_stream) {
         // if read_stream supports closing, then we handle abort cases such as http disconnection
@@ -147,7 +151,11 @@ async function get_object(req, res) {
             }, err.message);
             res.destroy(err);
         });
-        read_stream.pipe(res);
+        if (read_stream.decode_output_writer === true) {
+            decode_output_pool.pipe_releasing(read_stream, res);
+        } else {
+            read_stream.pipe(res);
+        }
     }
 
 }

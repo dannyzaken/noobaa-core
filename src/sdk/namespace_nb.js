@@ -3,6 +3,8 @@
 
 const _ = require('lodash');
 
+const config = require('../../config');
+
 const blob_translator = require('./blob_translator');
 const s3_utils = require('../endpoint/s3/s3_utils');
 const S3Error = require('../endpoint/s3/s3_errors').S3Error;
@@ -79,7 +81,7 @@ class NamespaceNB {
         return object_sdk.rpc_client.object.read_object_md(params);
     }
 
-    async read_object_stream(params, object_sdk) {
+    async read_object_stream(params, object_sdk, res) {
         params = _.defaults({
             client: object_sdk.rpc_client,
             bucket: this.target_bucket,
@@ -88,6 +90,14 @@ class NamespaceNB {
         // If set, part_number is positive integer from 1 to 10000
         if (params.part_number) _.unset(params, 'part_number');
         params = _.omit(params, 'noobaa_trigger_agent');
+        // PERF PROTOTYPE (RHSTOR-9608): only the S3 GET handler sets
+        // decode_output_writer, and it pipes the reader to `res` with the
+        // releasing writer. Any other consumer gets the stock stream.
+        if (params.decode_output_writer && res) {
+            params.allow_decode_output_pool = config.DECODE_OUTPUT_POOL === true;
+        } else {
+            params = _.omit(params, ['decode_output_writer', 'allow_decode_output_pool']);
+        }
         const reply = object_sdk.object_io.read_object_stream(params);
         return reply;
     }

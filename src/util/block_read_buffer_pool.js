@@ -28,6 +28,9 @@
  * get(size) returns a view of exactly `size` bytes on a base buffer whose
  * capacity is `size` rounded up to the class size. release() of anything that
  * did not come from get() is a no-op, so callers can release unconditionally.
+ *
+ * The same class also backs the decode output pool (util/decode_output_pool.js).
+ * Free lists are per size class, so 4 MiB and 8 MiB chunks never share one.
  */
 
 const config = require('../../config');
@@ -45,7 +48,33 @@ class BlockReadBufferPool {
         /** @type {WeakMap<Buffer, Buffer>} view -> base, only while lent out */
         this.lent = new WeakMap();
         this.idle_bytes = 0;
-        this.stats = { gets: 0, hits: 0, misses: 0, releases: 0, dropped: 0 };
+        this.stats = { gets: 0, hits: 0, misses: 0, releases: 0, dropped: 0, discards: 0 };
+    }
+
+    /**
+     * @param {Buffer} view
+     * @returns {boolean} true while the view is lent out by this pool
+     */
+    owns(view) {
+        return Boolean(view) && this.lent.has(view);
+    }
+
+    /**
+     * Forget a lent buffer without reusing it (something may still reference
+     * it, e.g. an aborted write). It is left to GC.
+     * @param {Buffer} view
+     * @returns {boolean} true if the buffer was a pooled one
+     */
+    discard(view) {
+        if (!view || !this.lent.has(view)) return false;
+        this.lent.delete(view);
+        this.stats.discards += 1;
+        return true;
+    }
+
+    /** lent out and not yet released or discarded */
+    get outstanding() {
+        return this.stats.gets - this.stats.releases - this.stats.discards;
     }
 
     /**
@@ -81,6 +110,9 @@ class BlockReadBufferPool {
         if (!base) return false;
         this.lent.delete(view);
         this.stats.releases += 1;
+        // PERF PROTOTYPE: integrity runs poison released memory so a use after
+        // release shows up as 0xDB bytes in the object data.
+        if (config.IO_POOL_POISON) base.fill(0xdb);
         if (this.idle_bytes + base.length > this.max_idle_bytes) {
             this.stats.dropped += 1;
             return true;
@@ -124,10 +156,15 @@ function release(buf) {
     if (instance && buf) instance.release(buf);
 }
 
-function format_stats_line(pool) {
+/**
+ * @param {BlockReadBufferPool} pool
+ * @param {string} [name]
+ */
+function format_stats_line(pool, name = 'read-buffer-pool') {
     const s = pool.stats;
-    return `PERF PROTOTYPE read-buffer-pool gets=${s.gets} hits=${s.hits} misses=${s.misses}` +
-        ` releases=${s.releases} dropped=${s.dropped} idle_bytes=${pool.idle_bytes}`;
+    return `PERF PROTOTYPE ${name} gets=${s.gets} hits=${s.hits} misses=${s.misses}` +
+        ` releases=${s.releases} dropped=${s.dropped} discards=${s.discards}` +
+        ` outstanding=${pool.outstanding} idle_bytes=${pool.idle_bytes}`;
 }
 
 exports.BlockReadBufferPool = BlockReadBufferPool;

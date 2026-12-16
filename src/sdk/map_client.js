@@ -24,6 +24,7 @@ const system_store = require('../server/system_services/system_store').get_insta
 const { ChunkAPI } = require('./map_api_types');
 const { RpcError, RPC_BUFFERS } = require('../rpc');
 const block_read_buffer_pool = require('../util/block_read_buffer_pool');
+const decode_output_pool = require('../util/decode_output_pool');
 
 // semphores global to the client
 const block_write_sem_global = new semaphore.Semaphore(config.IO_WRITE_CONCURRENCY_GLOBAL);
@@ -96,6 +97,7 @@ class MapClient {
      * @param {boolean} [props.check_dups]
      * @param {boolean} [props.skip_put_mapping]
      * @param {boolean} [props.verification_mode]
+     * @param {boolean} [props.allow_decode_output_pool] PERF PROTOTYPE: only the S3 GET path with the releasing writer
      * @param {Object} props.rpc_client
      * @param {string} [props.desc]
      * @param {nb.Tier[]} [props.current_tiers]
@@ -117,6 +119,10 @@ class MapClient {
         this.had_errors = false;
         this.current_tiers = props.current_tiers;
         this.verification_mode = props.verification_mode || false;
+        // PERF PROTOTYPE (RHSTOR-9608): decode into pooled buffers. Only set by
+        // object_io for a reader whose consumer releases after the HTTP write.
+        this.allow_decode_output_pool = Boolean(props.allow_decode_output_pool) &&
+            config.DECODE_OUTPUT_POOL === true && !this.verification_mode;
         Object.seal(this);
     }
 
@@ -434,7 +440,9 @@ class MapClient {
      * @param {nb.Chunk} chunk
      */
     async read_chunk(chunk) {
-        if (this.verification_mode) {
+        // PERF PROTOTYPE: pooled decode output must not be pinned by the LRU
+        // (the writer releases it), so pooled reads skip the cache.
+        if (this.verification_mode || this.allow_decode_output_pool || config.IO_CHUNK_READ_CACHE_BYPASS) {
             await this.read_chunk_data(chunk);
         } else {
             const cached_data = await chunk_read_cache.get_with_cache({
@@ -487,9 +495,35 @@ class MapClient {
     }
 
     async decode_chunk(chunk) {
-        await new Promise((resolve, reject) =>
-            nb_native().chunk_coder('dec', chunk, err => (err ? reject(err) : resolve()))
-        );
+        // PERF PROTOTYPE (RHSTOR-9608): lend a pooled output buffer to the native
+        // decoder. Native keeps its own reference to it during the async work.
+        const pool = this.allow_decode_output_pool && decode_output_pool.can_use(chunk) ?
+            decode_output_pool.get_pool() : null;
+        const out = pool ? pool.get(chunk.size) : undefined;
+        if (out) /** @type {any} */ (chunk).decode_output = out;
+        try {
+            await new Promise((resolve, reject) =>
+                nb_native().chunk_coder('dec', chunk, err => (err ? reject(err) : resolve()))
+            );
+        } catch (err) {
+            // the native callback ran, so native no longer touches `out`
+            if (out) {
+                decode_output_pool.stats.fallbacks += 1;
+                pool.release(out);
+            }
+            throw err;
+        } finally {
+            if (out) delete /** @type {any} */ (chunk).decode_output;
+        }
+        if (out) {
+            if (chunk.data === out) {
+                decode_output_pool.stats.decodes += 1;
+            } else {
+                // native used its own buffer (old addon or unsupported shape)
+                decode_output_pool.stats.fallbacks += 1;
+                pool.release(out);
+            }
+        }
     }
 
     async encode_chunk(chunk) {

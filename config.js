@@ -1395,6 +1395,25 @@ config.BLOCK_READ_BUFFER_POOL_CLASS_BYTES = 1024 * 1024;
 // idle buffers kept beyond this are left to GC
 config.BLOCK_READ_BUFFER_POOL_MAX_IDLE_BYTES = 512 * 1024 * 1024;
 config.BLOCK_READ_BUFFER_POOL_STATS_INTERVAL_MS = 30 * 1000;
+// PERF PROTOTYPE (RHSTOR-9608): the native decoder writes the chunk plaintext
+// into a reused JS buffer (encrypted snappy chunks, 1 data frag, no EC/LRC),
+// instead of a malloc + external Buffer per chunk. One switch for the S3 GET
+// path: it implies the release-after-write HTTP writer and skips the chunk
+// read LRU for pooled reads. Buffers go back after the HTTP write callback of
+// the last range slice of the chunk. Default off.
+config.DECODE_OUTPUT_POOL = false;
+config.DECODE_OUTPUT_POOL_CLASS_BYTES = 1024 * 1024;
+config.DECODE_OUTPUT_POOL_MAX_IDLE_BYTES = 256 * 1024 * 1024;
+config.DECODE_OUTPUT_POOL_STATS_INTERVAL_MS = 30 * 1000;
+// PERF PROTOTYPE: use the release-after-write GET writer without the pool,
+// so an unpooled comparison arm runs the same writer.
+config.IO_DECODE_OUTPUT_WRITER = false;
+// PERF PROTOTYPE: skip the chunk read LRU on every read (A/B arms with the same
+// cache policy; pooled reads always skip it).
+config.IO_CHUNK_READ_CACHE_BYPASS = false;
+// PERF PROTOTYPE: fill released pool buffers (both pools) with 0xDB, so a use
+// after release corrupts the object data visibly. For integrity tests.
+config.IO_POOL_POISON = false;
 
 config.TIERING_TTL_WORKER_ENABLED = false;
 config.TIERING_TTL_WORKER_BATCH_SIZE = 1000;
