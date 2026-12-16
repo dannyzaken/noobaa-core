@@ -31,6 +31,60 @@ const FrameStream = require('../util/frame_stream');
 // PERF PROTOTYPE (RHSTOR-9608): read lazily, so tests can flip the switch.
 const n2n_onread_pool = () => config.N2N_ONREAD_POOL === true;
 
+// PERF PROTOTYPE (RHSTOR-9608): one startup line per endpoint process with the
+// effective read-path switches, whenever any of them is not stock, so a tester can
+// check with `oc logs ... | grep IO_SWITCHES` that the env vars took effect.
+if (config.GC_STATS || config.RPC_IOV_BUFFERS || config.N2N_ONREAD_POOL || config.N2N_TCP_TLS === false ||
+    config.DECODE_OUTPUT_POOL || config.IO_DECODE_OUTPUT_WRITER || config.IO_CHUNK_READ_CACHE_BYPASS ||
+    config.IO_POOL_POISON || config.BLOCK_STORE_FS_DELEGATE_READ || config.BLOCK_READ_BUFFER_POOL) {
+    dbg.log0('IO_SWITCHES', JSON.stringify({
+        // N2N_TCP_TLS and N2N_ONREAD_POOL act only on the ICE transport; on WSS they are
+        // logged as null so the line shows what is really in effect
+        ice: config.ROLLBACK_N2N_TO_ICE,
+        tls: config.ROLLBACK_N2N_TO_ICE ? config.N2N_TCP_TLS : null,
+        onread: config.ROLLBACK_N2N_TO_ICE ? (config.N2N_ONREAD_POOL && !config.N2N_TCP_TLS) : null,
+        iov: config.RPC_IOV_BUFFERS,
+        writer: config.IO_DECODE_OUTPUT_WRITER || config.DECODE_OUTPUT_POOL,
+        decpool: config.DECODE_OUTPUT_POOL,
+        cache_bypass: config.IO_CHUNK_READ_CACHE_BYPASS || config.DECODE_OUTPUT_POOL,
+        fs_delegate: config.BLOCK_STORE_FS_DELEGATE_READ && Boolean(config.BLOCK_STORE_FS_DELEGATE_ROOT),
+        fs_delegate_root: config.BLOCK_STORE_FS_DELEGATE_ROOT || undefined,
+        fs_delegate_verify_digest: config.BLOCK_STORE_FS_DELEGATE_VERIFY_DIGEST,
+        read_pool: config.BLOCK_READ_BUFFER_POOL,
+        poison: config.IO_POOL_POISON,
+        gc_stats: config.GC_STATS,
+    }));
+}
+
+// PERF PROTOTYPE (RHSTOR-9608, GC_STATS): count V8 major GCs and their time per 30 s.
+// The buffer pools in this branch exist to cut fresh external (off-heap) Buffer
+// allocations; those drive major GCs, whose marking runs on the V8 worker threads.
+// So majors / major_ms and `external` are the mechanism metrics to watch next to
+// CPU per MiB. The read and decode pools log their own counters.
+if (config.GC_STATS) {
+    const { PerformanceObserver, constants } = require('perf_hooks');
+    let majors = 0;
+    let major_ms = 0;
+    new PerformanceObserver(list => {
+        for (const entry of list.getEntries()) {
+            const detail = /** @type {any} */ (entry).detail;
+            if (detail && detail.kind === constants.NODE_PERFORMANCE_GC_MAJOR) {
+                majors += 1;
+                major_ms += entry.duration;
+            }
+        }
+    }).observe({ entryTypes: ['gc'] });
+    setInterval(() => {
+        const { external, arrayBuffers, rss, heapUsed } = process.memoryUsage();
+        dbg.log0('GC_STATS 30s:', JSON.stringify({
+            majors, major_ms, external, arrayBuffers, rss, heapUsed,
+            receive: FrameStream.pool.stats,
+        }));
+        majors = 0;
+        major_ms = 0;
+    }, 30_000).unref();
+}
+
 // semphores global to the client
 const block_write_sem_global = new semaphore.Semaphore(config.IO_WRITE_CONCURRENCY_GLOBAL);
 const block_replicate_sem_global = new semaphore.Semaphore(config.IO_REPLICATE_CONCURRENCY_GLOBAL);

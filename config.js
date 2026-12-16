@@ -411,6 +411,10 @@ config.IO_CHUNK_READ_CACHE_SIZE = 256 * 1024 * 1024;
 // the ws library already assembles each message into one Buffer, so the RPC join
 // is free and this switch changes nothing. Default off.
 config.RPC_IOV_BUFFERS = false;
+// PERF PROTOTYPE (RHSTOR-9608): log V8 major GC counts and process memory every
+// 30 s on the endpoint (map_client), plus the N2N on-read pool counters.
+// Diagnostics only: it does not change the data path. Default off.
+config.GC_STATS = false;
 
 config.ALLOCATE_RETRY_DELAY_MS = 500;
 
