@@ -416,6 +416,26 @@ config.RPC_IOV_BUFFERS = false;
 // Diagnostics only: it does not change the data path. Default off.
 config.GC_STATS = false;
 
+// PERF PROTOTYPE (RHSTOR-9608): test-only modes that bypass the agent RPC in
+// MapClient.read_block, to measure the endpoint without the network and the agent.
+// '' = off (normal path)
+// 'memo' = keep each block reply in endpoint memory after the first RPC read (no network, no agent)
+// 'local' = read the block in-process from agent storage mounted in the endpoint (no network, no RPC)
+// Measurement only:
+// - 'memo' serves stale data if a block changes, and refuses to run with a pool that
+//   recycles block input buffers (N2N_ONREAD_POOL, BLOCK_READ_BUFFER_POOL).
+// - Both modes hand the same cached block buffer to many decodes. That is valid only
+//   for replicated (non-EC) tiers: erasure-code recovery (cm256) writes recovered
+//   data into its input buffers, which would corrupt the cached copy.
+config.IO_READ_BLOCK_TEST_MODE = '';
+// 'memo' mode: max bytes of block replies kept in memory (LRU)
+config.IO_READ_BLOCK_TEST_MEMO_SIZE = 8 * 1024 * 1024 * 1024;
+// 'local' mode: comma separated agent storage roots (each one holds a blocks_tree dir).
+// A block's node is mapped to a root on first read by finding the block file.
+config.IO_READ_BLOCK_TEST_LOCAL_ROOTS = '';
+// log the test mode counters every N ms (0 = never)
+config.IO_READ_BLOCK_TEST_LOG_INTERVAL = 30 * 1000;
+
 config.ALLOCATE_RETRY_DELAY_MS = 500;
 
 config.IO_WRITE_BLOCK_RETRIES = 5;
