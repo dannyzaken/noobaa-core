@@ -10,7 +10,8 @@ const RpcError = require('./rpc_error');
 const time_utils = require('../util/time_utils');
 const buffer_utils = require('../util/buffer_utils');
 const js_utils = require('../util/js_utils');
-const { RPC_BUFFERS } = require('./rpc_buffers');
+const config = require('../../config');
+const { RPC_BUFFERS, RPC_BUFFERS_IOV } = require('./rpc_buffers');
 
 /**
  *
@@ -159,9 +160,48 @@ class RpcRequest {
             this.reply = msg.body.reply;
             if (msg.body.buffers) {
                 const buffers = {};
-                _.forEach(msg.body.buffers, a => {
-                    buffers[a.name] = buffer_utils.extract_join(msg.buffers, a.len);
-                });
+                if (config.RPC_IOV_BUFFERS === true) {
+                    // PERF PROTOTYPE (RHSTOR-9608, RPC_IOV_BUFFERS): keep the received slices of
+                    // each buffer instead of joining them into one new Buffer here.
+                    //
+                    // On the ICE TCP transport a 4 MiB read_block reply arrives as many slices:
+                    // ~64 KiB socket reads on plain TCP, or ~223 TLS records of ~16 KiB each with
+                    // TLS on. The stock path joins them with a 4 MiB copy per block. The chunk
+                    // decoder accepts a list of buffers, so map_client.read_block() takes the
+                    // slices from buffers[RPC_BUFFERS_IOV] and the copy never happens.
+                    // (On WSS the ws library delivers each message as one Buffer, so there is
+                    // a single slice and the stock join is already free.)
+                    //
+                    // Every other caller still sees buffers[name] as one Buffer: each name is a
+                    // lazy getter that joins on first access and then replaces itself with the
+                    // joined value (or with whatever a caller assigns).
+                    const iovs = {};
+                    _.forEach(msg.body.buffers, a => {
+                        const iov = buffer_utils.extract(msg.buffers, a.len);
+                        iovs[a.name] = iov;
+                        Object.defineProperty(buffers, a.name, {
+                            enumerable: true,
+                            configurable: true,
+                            get() {
+                                const joined = buffer_utils.join(iov, a.len);
+                                Object.defineProperty(buffers, a.name, {
+                                    value: joined, enumerable: true, writable: true, configurable: true,
+                                });
+                                return joined;
+                            },
+                            set(v) {
+                                Object.defineProperty(buffers, a.name, {
+                                    value: v, enumerable: true, writable: true, configurable: true,
+                                });
+                            },
+                        });
+                    });
+                    buffers[RPC_BUFFERS_IOV] = iovs;
+                } else {
+                    _.forEach(msg.body.buffers, a => {
+                        buffers[a.name] = buffer_utils.extract_join(msg.buffers, a.len);
+                    });
+                }
                 this.reply[RPC_BUFFERS] = buffers;
             }
             this._response_defer.resolve(this.reply);

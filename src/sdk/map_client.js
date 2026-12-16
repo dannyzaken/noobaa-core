@@ -23,6 +23,7 @@ const system_store = require('../server/system_services/system_store').get_insta
 
 const { ChunkAPI } = require('./map_api_types');
 const { RpcError, RPC_BUFFERS } = require('../rpc');
+const { RPC_BUFFERS_IOV } = require('../rpc/rpc_buffers');
 const block_read_buffer_pool = require('../util/block_read_buffer_pool');
 const decode_output_pool = require('../util/decode_output_pool');
 const FrameStream = require('../util/frame_stream');
@@ -610,6 +611,14 @@ class MapClient {
                     timeout: config.IO_READ_BLOCK_TIMEOUT,
                     auth_token: null // ignore the client options when talking to agents
                 });
+
+                // PERF PROTOTYPE (RHSTOR-9608, RPC_IOV_BUFFERS): return the received slices
+                // as is. The native decoder takes frag.data as a Buffer or a list of Buffers,
+                // so the 4 MiB join is skipped (ICE transport; on WSS there is one slice). Verification mode hashes and compares whole
+                // buffers below, so it keeps the joined Buffer. Replies that did not come over
+                // RPC (CephFS delegate, cloud stores) have no slices and take the stock path.
+                const iov = !this.verification_mode && res[RPC_BUFFERS][RPC_BUFFERS_IOV];
+                if (iov && iov.data) return iov.data;
 
                 /** @type {Buffer} */
                 const data = res[RPC_BUFFERS].data;

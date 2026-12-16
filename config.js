@@ -403,6 +403,15 @@ config.MAX_OBJECT_PART_SIZE = 64 * 1024 * 1024;
 
 config.IO_CHUNK_READ_CACHE_SIZE = 256 * 1024 * 1024;
 
+// PERF PROTOTYPE (RHSTOR-9608): keep the received slices of RPC reply buffers
+// and let the chunk decoder take them as a list, instead of a 4 MiB join per
+// block (see RpcRequest._set_response). It saves a copy only where the RPC layer
+// receives a block in many slices: the ICE TCP transport (~64 KiB socket reads,
+// or ~223 TLS records of ~16 KiB with TLS on). On WSS (the default N2N transport)
+// the ws library already assembles each message into one Buffer, so the RPC join
+// is free and this switch changes nothing. Default off.
+config.RPC_IOV_BUFFERS = false;
+
 config.ALLOCATE_RETRY_DELAY_MS = 500;
 
 config.IO_WRITE_BLOCK_RETRIES = 5;
