@@ -1386,6 +1386,15 @@ config.BLOCK_STORE_FS_DELEGATE_RESCAN_MIN_MS = 5 * 1000;
 // PERF PROTOTYPE: false skips the endpoint-side sha of each delegated block
 // (CONFIG_JS_BLOCK_STORE_FS_DELEGATE_VERIFY_DIGEST=false). Id/size/md checks stay.
 config.BLOCK_STORE_FS_DELEGATE_VERIFY_DIGEST = true;
+// PERF PROTOTYPE (RHSTOR-9608): reuse the buffers that endpoint-side block reads
+// (the CephFS delegate) fill, instead of one new allocation per block.
+// Buffers go back to the pool after the chunk decode (map_client). Default off.
+config.BLOCK_READ_BUFFER_POOL = false;
+// base buffer capacity = block size rounded up to this
+config.BLOCK_READ_BUFFER_POOL_CLASS_BYTES = 1024 * 1024;
+// idle buffers kept beyond this are left to GC
+config.BLOCK_READ_BUFFER_POOL_MAX_IDLE_BYTES = 512 * 1024 * 1024;
+config.BLOCK_READ_BUFFER_POOL_STATS_INTERVAL_MS = 30 * 1000;
 
 config.TIERING_TTL_WORKER_ENABLED = false;
 config.TIERING_TTL_WORKER_BATCH_SIZE = 1000;

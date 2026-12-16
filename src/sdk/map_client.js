@@ -23,6 +23,7 @@ const system_store = require('../server/system_services/system_store').get_insta
 
 const { ChunkAPI } = require('./map_api_types');
 const { RpcError, RPC_BUFFERS } = require('../rpc');
+const block_read_buffer_pool = require('../util/block_read_buffer_pool');
 
 // semphores global to the client
 const block_write_sem_global = new semaphore.Semaphore(config.IO_WRITE_CONCURRENCY_GLOBAL);
@@ -456,6 +457,7 @@ class MapClient {
         await Promise.all(data_frags.map(frag => this.read_frag(frag, chunk)));
         try {
             await this.decode_chunk(chunk);
+            if (!this.verification_mode) release_frag_buffers(data_frags);
         } catch (err) {
             // verification mode will error if data fragments cannot be decoded
             if (this.verification_mode) throw err;
@@ -467,6 +469,7 @@ class MapClient {
 
             await Promise.all(all_frags.map(frag => this.read_frag(frag, chunk)));
             await this.decode_chunk(chunk);
+            release_frag_buffers(all_frags);
         }
 
         // verification mode will also read the parity frags and decode it
@@ -680,6 +683,21 @@ class MapClient {
         }
     }
 
+}
+
+
+/**
+ * PERF PROTOTYPE (RHSTOR-9608): after a successful decode the frag buffers are
+ * no longer needed (the decoder output is always a new buffer, see
+ * nb_bufs_detach), so pooled ones go back to the block read buffer pool.
+ * @param {nb.Frag[]} frags
+ */
+function release_frag_buffers(frags) {
+    for (const frag of frags) {
+        if (frag.data && block_read_buffer_pool.get_pool()?.release(frag.data)) {
+            frag.data = undefined;
+        }
+    }
 }
 
 exports.MapClient = MapClient;

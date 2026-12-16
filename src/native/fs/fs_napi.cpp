@@ -1248,17 +1248,32 @@ struct Readfile : public FSWorker
     uint8_t* _data;
     int _len;
     std::vector<std::string> _xattr_get_keys;
+    // PERF PROTOTYPE (RHSTOR-9608): optional caller buffer (options.buffer).
+    // The file is read into it instead of a new allocation, and the same
+    // buffer object is returned as data. The file must fit in it.
+    Napi::Reference<Napi::Buffer<uint8_t>> _target_ref;
+    uint8_t* _target;
+    size_t _target_len;
     Readfile(const Napi::CallbackInfo& info)
         : FSWorker(info)
         , _read_xattr(false)
         , _data(0)
         , _len(0)
+        , _target(0)
+        , _target_len(0)
     {
         _path = info[1].As<Napi::String>();
         if (info[2].ToBoolean()) {
             Napi::Object options = info[2].As<Napi::Object>();
             _read_xattr = options.Get("read_xattr").ToBoolean();
             load_xattr_get_keys(options, _xattr_get_keys);
+            Napi::Value v_buffer = options.Get("buffer");
+            if (v_buffer.IsBuffer()) {
+                auto target = v_buffer.As<Napi::Buffer<uint8_t>>();
+                _target = target.Data();
+                _target_len = target.Length();
+                _target_ref = Napi::Persistent(target);
+            }
         }
         Begin(XSTR() << "Readfile " << DVAL(_path));
     }
@@ -1280,13 +1295,22 @@ struct Readfile : public FSWorker
         }
 
         _len = _stat_res.st_size;
-        int r = posix_memalign((void**)&_data, DIO_BUFFER_MEMALIGN, _len);
-        if (r || (!_data && _len > 0)) {
-            SetError(XSTR() << "FS::readFile: failed to allocate memory " << DVAL(_len) << DVAL(_path));
-            return;
+        uint8_t* p = 0;
+        if (_target) {
+            if ((size_t)_stat_res.st_size > _target_len) {
+                SetError(XSTR() << "FS::readFile: file larger than buffer " << DVAL(_len) << DVAL(_target_len) << DVAL(_path));
+                return;
+            }
+            p = _target;
+        } else {
+            int r = posix_memalign((void**)&_data, DIO_BUFFER_MEMALIGN, _len);
+            if (r || (!_data && _len > 0)) {
+                SetError(XSTR() << "FS::readFile: failed to allocate memory " << DVAL(_len) << DVAL(_path));
+                return;
+            }
+            p = _data;
         }
 
-        uint8_t* p = _data;
         int remain = _len;
         while (remain > 0) {
             ssize_t len = read(fd, p, remain);
@@ -1312,13 +1336,17 @@ struct Readfile : public FSWorker
         auto res_stat = Napi::Object::New(env);
         set_stat_res(res_stat, env, _stat_res, _xattr);
 
-        auto data = _data;
-        _data = 0; // nullify so dtor will ignore, GC will call buffer_releaser
-        auto buf = Napi::Buffer<uint8_t>::New(env, data, _len, buffer_releaser);
-
         auto res = Napi::Object::New(env);
         res["stat"] = res_stat;
-        res["data"] = buf;
+        if (_target) {
+            // caller buffer: stat.size tells how many bytes are valid
+            res["data"] = _target_ref.Value();
+        } else {
+            auto data = _data;
+            _data = 0; // nullify so dtor will ignore, GC will call buffer_releaser
+            auto buf = Napi::Buffer<uint8_t>::New(env, data, _len, buffer_releaser);
+            res["data"] = buf;
+        }
         _deferred.Resolve(res);
         ReportWorkerStats(0);
     }

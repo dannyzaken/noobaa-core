@@ -679,3 +679,103 @@ mocha.describe('block store fs delegate local layout', function() {
         assert.ok(agent_src.includes('fs_delegate.write_node_identity('));
     });
 });
+
+mocha.describe('block read buffer pool', function() {
+    const block_read_buffer_pool = require('../../../util/block_read_buffer_pool');
+    const POOL_KEYS = ['BLOCK_READ_BUFFER_POOL', 'BLOCK_READ_BUFFER_POOL_STATS_INTERVAL_MS'];
+    let saved;
+    let saved_pool;
+
+    mocha.beforeEach(function() {
+        saved = saved_config();
+        saved_pool = {};
+        for (const key of POOL_KEYS) saved_pool[key] = config[key];
+        config.BLOCK_STORE_FS_DELEGATE_STATS_INTERVAL_MS = 0;
+        config.BLOCK_STORE_FS_DELEGATE_RESCAN_MIN_MS = 0;
+        config.BLOCK_READ_BUFFER_POOL_STATS_INTERVAL_MS = 0;
+        enable_read('/mnt/nb-blocks');
+    });
+
+    mocha.afterEach(function() {
+        restore_config(saved);
+        for (const key of POOL_KEYS) config[key] = saved_pool[key];
+    });
+
+    mocha.it('reuses released buffers by size class and ignores foreign buffers', function() {
+        const pool = new block_read_buffer_pool.BlockReadBufferPool({ class_bytes: 1024, max_idle_bytes: 4096 });
+        const a = pool.get(1000);
+        assert.strictEqual(a.length, 1000);
+        assert.strictEqual(pool.release(Buffer.alloc(1000)), false);
+        assert.strictEqual(pool.release(a), true);
+        assert.strictEqual(pool.release(a), false, 'a second release is a no-op');
+        const b = pool.get(700);
+        assert.strictEqual(b.length, 700);
+        assert.strictEqual(b.buffer, a.buffer, 'same 1024 class reuses the base');
+        const c = pool.get(1500);
+        assert.notStrictEqual(c.buffer, a.buffer, '2048 class is a new base');
+        assert.deepStrictEqual(
+            { hits: pool.stats.hits, misses: pool.stats.misses, releases: pool.stats.releases },
+            { hits: 1, misses: 2, releases: 1 },
+        );
+    });
+
+    mocha.it('drops buffers above the idle cap', function() {
+        const pool = new block_read_buffer_pool.BlockReadBufferPool({ class_bytes: 1024, max_idle_bytes: 1024 });
+        const a = pool.get(1024);
+        const b = pool.get(1024);
+        pool.release(a);
+        pool.release(b);
+        assert.strictEqual(pool.idle_bytes, 1024);
+        assert.strictEqual(pool.stats.dropped, 1);
+    });
+
+    mocha.it('get_pool follows the config flag', function() {
+        config.BLOCK_READ_BUFFER_POOL = false;
+        assert.strictEqual(block_read_buffer_pool.get_pool(), null);
+        config.BLOCK_READ_BUFFER_POOL = true;
+        const pool = block_read_buffer_pool.get_pool();
+        assert.ok(pool);
+        assert.strictEqual(block_read_buffer_pool.get_pool(), pool);
+    });
+
+    mocha.it('the delegate reads into a pooled buffer of the block size', async function() {
+        config.BLOCK_READ_BUFFER_POOL = true;
+        const data = Buffer.from('pooled-block-bytes');
+        const md = block_md('0123456789abcdef01234567', data);
+        let seen;
+        const delegate = make_delegate(async function read_file(ctx, file_path, options) {
+            seen = options;
+            data.copy(options.buffer);
+            return {
+                data: options.buffer,
+                stat: { size: data.length, xattr: xattr_of(stored_md(md.id, data)) },
+            };
+        });
+        delegate.node_dirs.set(md.node, '/agent');
+        const res = await delegate.read_block(md);
+        const out = res[RPC_BUFFERS].data;
+        assert.ok(seen && seen.read_xattr && Buffer.isBuffer(seen.buffer));
+        assert.strictEqual(out, seen.buffer);
+        assert.ok(out.equals(data));
+        assert.strictEqual(block_read_buffer_pool.get_pool().release(out), true);
+    });
+
+    mocha.it('a short file in a pooled buffer is a size mismatch', async function() {
+        config.BLOCK_READ_BUFFER_POOL = true;
+        const data = Buffer.from('pooled-block-bytes');
+        const md = block_md('0123456789abcdef01234567', data);
+        const delegate = make_delegate(async function read_file(ctx, file_path, options) {
+            data.copy(options.buffer);
+            return {
+                data: options.buffer,
+                stat: { size: data.length - 1, xattr: xattr_of(stored_md(md.id, data)) },
+            };
+        });
+        delegate.node_dirs.set(md.node, '/agent');
+        const res = await read_with_rpc_fallback(md, async function rpc_read() {
+            return { via: 'rpc' };
+        }, { timeout: 1000 }, delegate);
+        assert.deepStrictEqual(res, { via: 'rpc' });
+        assert.strictEqual(delegate.stats.fallbacks[REASONS.SIZE_MISMATCH], 1);
+    });
+});
