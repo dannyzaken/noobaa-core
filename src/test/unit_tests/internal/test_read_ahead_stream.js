@@ -33,7 +33,9 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
  */
 function make_io(opts) {
     const io = new ObjectIO();
-    io._io_buffers_sem = new semaphore.Semaphore(opts.sem_cap || 64 * WINDOW);
+    io._io_buffers_sem = new semaphore.Semaphore(opts.sem_cap || 64 * WINDOW,
+        opts.sem_timeout ? { timeout: opts.sem_timeout, timeout_error_code: 'IO_STREAM_ITEM_TIMEOUT' } : undefined);
+    const short_done = new Set();
     io.stats = { calls: [], inflight: 0, max_inflight: 0 };
     io.read_object = async params => {
         io.stats.calls.push([params.start, params.end]);
@@ -44,6 +46,10 @@ function make_io(opts) {
             await sleep(opts.delay ? opts.delay(params.start) : Math.floor(Math.random() * 15));
             if (opts.fail_at !== undefined && params.start === opts.fail_at) {
                 throw new Error('injected read error at ' + params.start);
+            }
+            if (opts.short_at !== undefined && params.start === opts.short_at && !short_done.has(params.start)) {
+                short_done.add(params.start);
+                return [{ data: expected_bytes(params.start, params.end - 100) }]; // 100 bytes short
             }
             if (opts.missing && opts.missing.includes(params.start)) {
                 return [{ start: params.start, end: params.end }]; // a missing part (no data)
@@ -134,36 +140,75 @@ mocha.describe('ObjectIO read-ahead stream (IO_READ_AHEAD_WINDOWS)', function() 
         assert.strictEqual(io._io_buffers_sem.value, 64 * WINDOW, 'semaphore fully released');
     });
 
-    mocha.it('destroy: windows still waiting for a permit never read; nothing is pushed after', async function() {
+    mocha.it('destroy: no read starts after destroy, nothing is pushed, permits return', async function() {
         config.IO_READ_AHEAD_WINDOWS = 4;
         const size = 20 * WINDOW;
-        // the semaphore admits 2 windows at a time, so 3 of the 5 started windows wait for a permit
-        const io = make_io({ size, sem_cap: 2 * WINDOW, delay: () => 30 });
+        const cap = 2 * WINDOW;
+        const io = make_io({ size, sem_cap: cap, delay: () => 30 });
         const readable = io.read_object_stream(make_params(size));
         const first = await new Promise(resolve => readable.once('data', resolve));
         assert.ok(first.equals(expected_bytes(0, first.length)));
+        let pushed_after = 0;
+        readable.on('data', () => { pushed_after += 1; });
         readable.destroy();
         const calls_at_destroy = io.stats.calls.length;
         await sleep(200);
-        // only windows that already held a permit could still call read_object
-        assert.ok(io.stats.calls.length <= calls_at_destroy + 2,
-            `${io.stats.calls.length - calls_at_destroy} reads started after destroy`);
-        assert.ok(io.stats.calls.length < 20);
-        assert.strictEqual(io._io_buffers_sem.value, 2 * WINDOW, 'semaphore fully released');
+        assert.strictEqual(io.stats.calls.length, calls_at_destroy, 'a read started after destroy');
+        assert.strictEqual(pushed_after, 0, 'data emitted after destroy');
+        assert.strictEqual(io._io_buffers_sem.value, cap, 'semaphore fully released');
     });
 
-    mocha.it('missing parts are filled in order from missing_part_getter', async function() {
+    mocha.it('stalled consumer: unconsumed windows keep their permits (memory stays accounted)', async function() {
+        config.IO_READ_AHEAD_WINDOWS = 2;
+        const size = 20 * WINDOW;
+        const cap = 4 * WINDOW;
+        const io = make_io({ size, sem_cap: cap, delay: () => 5 });
+        const readable = io.read_object_stream(make_params(size));
+        readable.pause();
+        readable.read(0); // start the stream without consuming
+        await sleep(150);
+        // windows that finished but were not handed to the stream still hold their permits
+        const held = cap - io._io_buffers_sem.value;
+        const handed = io.stats.calls.length * WINDOW - held; // windows already moved to the stream
+        assert.ok(held >= WINDOW, `held ${held}`);
+        assert.ok(handed <= 2 * WINDOW, `${handed / WINDOW} windows outside the semaphore`);
+        readable.destroy();
+        await sleep(50);
+        assert.strictEqual(io._io_buffers_sem.value, cap, 'semaphore fully released');
+    });
+
+    mocha.it('speculative windows never wait: a short semaphore timeout does not fail the GET', async function() {
+        config.IO_READ_AHEAD_WINDOWS = 1;
+        const size = 4 * WINDOW;
+        // one window of capacity, reads slower than the semaphore timeout
+        const io = make_io({ size, sem_cap: WINDOW, sem_timeout: 20, delay: () => 60 });
+        const out = await read_all(io.read_object_stream(make_params(size)));
+        assert.ok(out.equals(expected_bytes(0, size)));
+        assert.strictEqual(io.stats.max_inflight, 1);
+    });
+
+    mocha.it('a short window: the windows after it are dropped and the rest is re-read', async function() {
+        config.IO_READ_AHEAD_WINDOWS = 3;
+        const size = 8 * WINDOW;
+        const io = make_io({ size, short_at: 2 * WINDOW, delay: start => (start === 2 * WINDOW ? 1 : 20) });
+        const out = await read_all(io.read_object_stream(make_params(size)));
+        assert.ok(out.equals(expected_bytes(0, size)), `got ${out.length} of ${size} bytes`);
+        assert.strictEqual(io._io_buffers_sem.value, 64 * WINDOW, 'semaphore fully released');
+    });
+
+    mocha.it('with missing_part_getter (namespace cache) the stock stream is used', async function() {
         config.IO_READ_AHEAD_WINDOWS = 2;
         const size = 6 * WINDOW;
-        const io = make_io({ size, missing: [2 * WINDOW, 4 * WINDOW] });
+        const io = make_io({ size, missing: [2 * WINDOW, 4 * WINDOW], delay: () => 10 });
         const params = make_params(size, {
             missing_part_getter: async (start, end) => {
                 await sleep(5);
                 return expected_bytes(start, end);
             },
         });
-        const out = await read_all(io.read_object_stream(params));
+        const out = await read_all(io.read_object_stream(params), 5);
         assert.ok(out.equals(expected_bytes(0, size)));
+        assert.strictEqual(io.stats.max_inflight, 1);
     });
 
     mocha.it('k=0 keeps the stock stream (one window per _read)', async function() {
