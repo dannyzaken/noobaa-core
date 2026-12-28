@@ -1374,6 +1374,40 @@ config.BLOCK_STORE_FS_XATTR_TRIGGER_RECALL = 'user._trigger.recall';
 config.BLOCK_STORE_FS_XATTR_TRIGGER_MIGRATE = 'user._trigger.migrate';
 config.BLOCK_STORE_FS_XATTR_TRIGGER_PREMIGRATE = 'user._trigger.premigrate';
 
+//////////////////////////////////////////////////////////////////////
+// DECODE OUTPUT POOL - PERF PROTOTYPE (RHSTOR-9608), NOT FOR MERGE //
+//////////////////////////////////////////////////////////////////////
+// Design, flow and limitations: docs/design/decode-output-pool-prototype.md
+// Everything here is off by default, and then the read path is the stock one.
+// Set on the endpoint only, e.g. CONFIG_JS_DECODE_OUTPUT_POOL=true
+
+// The main switch. On S3 GET, the native decoder writes the chunk plaintext into a reused
+// JS buffer, instead of a malloc + new external Buffer per chunk. It applies to encrypted
+// snappy chunks with 1 data frag (no EC/LRC). Other chunks use the stock output.
+// The switch also implies:
+// - the GET response is written by decode_output_pool.pipe_releasing(), which returns each
+//   buffer after the res.write callback of its last slice.
+// - pooled reads skip the chunk read LRU (IO_CHUNK_READ_CACHE_SIZE).
+config.DECODE_OUTPUT_POOL = false;
+// The capacity of a pooled buffer is the chunk size rounded up to a multiple of this.
+// Each capacity has its own free list.
+config.DECODE_OUTPUT_POOL_CLASS_BYTES = 1024 * 1024;
+// Cap on idle buffers, per process (so with ENDPOINT_FORKS=4 the pod can hold 4 times this).
+// A buffer released above the cap is left to GC. Buffers in use are not limited by this.
+config.DECODE_OUTPUT_POOL_MAX_IDLE_BYTES = 256 * 1024 * 1024;
+// How often to print the pool counters to the log. 0 disables it.
+config.DECODE_OUTPUT_POOL_STATS_INTERVAL_MS = 30 * 1000;
+
+// Switches for A/B tests and integrity tests only:
+// Use the pipe_releasing() writer without the pool, to measure the writer alone.
+config.IO_DECODE_OUTPUT_WRITER = false;
+// Skip the chunk read LRU on every read, so the control arm has the same cache policy as
+// the pooled arm (pooled reads always skip it).
+config.IO_CHUNK_READ_CACHE_BYPASS = false;
+// Fill every released buffer with 0xDB, so a use after release corrupts the object data
+// in a visible way. It costs CPU, so never measure performance with it.
+config.IO_POOL_POISON = false;
+
 config.TIERING_TTL_WORKER_ENABLED = false;
 config.TIERING_TTL_WORKER_BATCH_SIZE = 1000;
 config.TIERING_TTL_WORKER_BATCH_DELAY = 1 * 60 * 1000; // 1 minutes

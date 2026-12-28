@@ -18,6 +18,7 @@ const CoalesceStream = require('../util/coalesce_stream');
 const system_store = require('../server/system_services/system_store').get_instance();
 
 const { MapClient } = require('./map_client');
+const decode_output_pool = require('../util/decode_output_pool');
 const { ChunkAPI } = require('./map_api_types');
 const { RpcError } = require('../rpc');
 const { get_create_object_upload_params, CREATE_MULTIPART_PARAMS, COMPLETE_MULTIPART_PARAMS } = require('../util/object_utils');
@@ -66,6 +67,10 @@ Object.isFrozen(RpcError); // otherwise unused
  * @property {number} [watermark]
  * @property {function} [missing_part_getter]
  * @property {nb.ChunkInfo[]} [prefetched_chunks]
+ * @property {boolean} [decode_output_writer] PERF PROTOTYPE: the consumer writes with
+ *      decode_output_pool.pipe_releasing(). Copied to the returned reader
+ * @property {boolean} [allow_decode_output_pool] PERF PROTOTYPE: decode into pooled buffers.
+ *      Set it only together with decode_output_writer, otherwise nothing returns the buffers
  *
  * @typedef {Object} CachedRead
  * @property {nb.ObjectInfo} object_md
@@ -99,6 +104,9 @@ class ObjectReadable extends stream.Readable {
         this.pos = start;
         this.pending = [];
         this._read = read;
+        // PERF PROTOTYPE (RHSTOR-9608): true tells the consumer to write this stream with
+        // decode_output_pool.pipe_releasing() and not with pipe()
+        this.decode_output_writer = false;
     }
 }
 
@@ -662,6 +670,12 @@ class ObjectIO {
                         end: effective_end,
                         prefetched_chunks,
                     });
+                    // PERF PROTOTYPE (RHSTOR-9608): the reader was aborted during the read,
+                    // so these slices will never be written
+                    if (params.allow_decode_output_pool && reader.destroyed) {
+                        decode_output_pool.drop_slices((buffers || []).map(b => b.data));
+                        return;
+                    }
                     if (buffers && buffers.length) {
                         for (const buffer of buffers) {
                             if (buffer.data) {
@@ -716,6 +730,9 @@ class ObjectIO {
                                 ...params,
                                 start: params.object_md.size - 1024,
                                 end: params.object_md.size,
+                                // PERF PROTOTYPE (RHSTOR-9608): the result is dropped here,
+                                // so nothing would release pooled buffers
+                                allow_decode_output_pool: false,
                             });
                         });
                     } catch (err) {
@@ -725,6 +742,17 @@ class ObjectIO {
                 }, 10);
             }
         }, params.watermark);
+        if (params.allow_decode_output_pool) {
+            // PERF PROTOTYPE (RHSTOR-9608): on abort, the slices in reader.pending will never be written.
+            // Known gap: slices that were already pushed into the internal buffer of the Readable
+            // are not settled here. GC still frees them, but the `outstanding` counter stays too high.
+            reader._destroy = (err, callback) => {
+                decode_output_pool.drop_slices(reader.pending);
+                reader.pending = [];
+                callback(err);
+            };
+        }
+        if (params.decode_output_writer) reader.decode_output_writer = true;
         return reader;
     }
 
@@ -755,12 +783,29 @@ class ObjectIO {
             location_info: this.location_info,
             rpc_client: params.client,
             verification_mode: this._verification_mode,
+            allow_decode_output_pool: params.allow_decode_output_pool,
             report_error: (block_md, action, err) => this._report_error_on_object_read(params, block_md, err),
         });
-        await mc.run_read_object();
-        if (mc.had_errors) throw new Error('Read map errors');
+        if (!mc.allow_decode_output_pool) {
+            await mc.run_read_object();
+            if (mc.had_errors) throw new Error('Read map errors');
+            return slice_buffers_in_range(mc.chunks, params.start, params.end);
+        }
 
-        return slice_buffers_in_range(mc.chunks, params.start, params.end);
+        // PERF PROTOTYPE (RHSTOR-9608): with pooled decode output, chunk.data belongs to the pool.
+        // On success the slices take a lease on it. On error no slice left this function,
+        // so the decoded buffers go straight back to the pool.
+        let buffers;
+        try {
+            await mc.run_read_object();
+            if (mc.had_errors) throw new Error('Read map errors');
+            buffers = slice_buffers_in_range(mc.chunks, params.start, params.end);
+        } catch (err) {
+            decode_output_pool.release_chunks(mc.chunks);
+            throw err;
+        }
+        decode_output_pool.lease_chunk_slices(mc.chunks, buffers);
+        return buffers;
     }
 
 

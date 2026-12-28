@@ -23,6 +23,7 @@ const system_store = require('../server/system_services/system_store').get_insta
 
 const { ChunkAPI } = require('./map_api_types');
 const { RpcError, RPC_BUFFERS } = require('../rpc');
+const decode_output_pool = require('../util/decode_output_pool');
 
 // semphores global to the client
 const block_write_sem_global = new semaphore.Semaphore(config.IO_WRITE_CONCURRENCY_GLOBAL);
@@ -95,6 +96,8 @@ class MapClient {
      * @param {boolean} [props.check_dups]
      * @param {boolean} [props.skip_put_mapping]
      * @param {boolean} [props.verification_mode]
+     * @param {boolean} [props.allow_decode_output_pool] PERF PROTOTYPE: the caller takes ownership of
+     *      pooled chunk.data buffers, and must lease or release them (see util/decode_output_pool.js)
      * @param {Object} props.rpc_client
      * @param {string} [props.desc]
      * @param {nb.Tier[]} [props.current_tiers]
@@ -116,6 +119,11 @@ class MapClient {
         this.had_errors = false;
         this.current_tiers = props.current_tiers;
         this.verification_mode = props.verification_mode || false;
+        // PERF PROTOTYPE (RHSTOR-9608): decode into pooled buffers. Only object_io sets it, for
+        // a reader whose consumer releases the buffers after the HTTP write.
+        // Verification mode is excluded: it decodes each chunk twice and compares the outputs.
+        this.allow_decode_output_pool = Boolean(props.allow_decode_output_pool) &&
+            config.DECODE_OUTPUT_POOL === true && !this.verification_mode;
         Object.seal(this);
     }
 
@@ -433,7 +441,10 @@ class MapClient {
      * @param {nb.Chunk} chunk
      */
     async read_chunk(chunk) {
-        if (this.verification_mode) {
+        // PERF PROTOTYPE (RHSTOR-9608): pooled reads skip the LRU. The LRU would keep a reference
+        // to a buffer that the pool gives to another chunk after the HTTP write.
+        // The cost: no cache hits, and no merging of concurrent reads of the same chunk.
+        if (this.verification_mode || this.allow_decode_output_pool || config.IO_CHUNK_READ_CACHE_BYPASS) {
             await this.read_chunk_data(chunk);
         } else {
             const cached_data = await chunk_read_cache.get_with_cache({
@@ -483,10 +494,47 @@ class MapClient {
         }
     }
 
+    /**
+     * Decode chunk.frags into chunk.data.
+     *
+     * PERF PROTOTYPE (RHSTOR-9608): when allowed, lend a pooled buffer to the native decoder
+     * through chunk.decode_output. After a successful return there are two cases:
+     * - chunk.data is the pooled buffer. It stays lent out, and read_object() in object_io
+     *   leases or releases it.
+     * - chunk.data is a stock buffer. The pooled buffer was already released here.
+     * After an error the pooled buffer was also released here.
+     *
+     * @param {nb.Chunk} chunk
+     */
     async decode_chunk(chunk) {
-        await new Promise((resolve, reject) =>
-            nb_native().chunk_coder('dec', chunk, err => (err ? reject(err) : resolve()))
-        );
+        const pool = this.allow_decode_output_pool && decode_output_pool.can_use(chunk) ?
+            decode_output_pool.get_pool() : null;
+        const out = pool ? pool.get(chunk.size) : undefined;
+        if (out) /** @type {any} */ (chunk).decode_output = out;
+        try {
+            await new Promise((resolve, reject) =>
+                nb_native().chunk_coder('dec', chunk, err => (err ? reject(err) : resolve()))
+            );
+        } catch (err) {
+            // Safe to reuse `out`: an error means that the native work has finished
+            // (or never started), so no thread writes into it any more.
+            if (out) {
+                decode_output_pool.stats.fallbacks += 1;
+                pool.release(out);
+            }
+            throw err;
+        } finally {
+            if (out) delete /** @type {any} */ (chunk).decode_output;
+        }
+        if (out) {
+            if (chunk.data === out) {
+                decode_output_pool.stats.decodes += 1;
+            } else {
+                // native did not use `out` (old addon or unsupported chunk)
+                decode_output_pool.stats.fallbacks += 1;
+                pool.release(out);
+            }
+        }
     }
 
     async encode_chunk(chunk) {
