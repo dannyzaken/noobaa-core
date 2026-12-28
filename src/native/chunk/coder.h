@@ -53,6 +53,14 @@ struct NB_Coder_Chunk {
     int lrc_frags;
     int frags_count;
     int frag_size;
+
+    // PERF PROTOTYPE (RHSTOR-9608): optional output buffer for the decoder, lent by JS.
+    // Design: docs/design/decode-output-pool-prototype.md
+    // The memory belongs to a JS Buffer. Native code never frees it.
+    // The caller must keep that Buffer alive until the decode is finished.
+    uint8_t* decode_output; // null when JS did not lend a buffer
+    int decode_output_len; // capacity, may be larger than the chunk size
+    bool decode_output_used; // out: the plaintext is in decode_output, and `data` only points to it
 };
 
 void nb_chunk_coder_init();

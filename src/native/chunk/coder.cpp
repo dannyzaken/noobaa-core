@@ -97,6 +97,9 @@ nb_chunk_init(struct NB_Coder_Chunk* chunk)
     chunk->lrc_group = 0;
     chunk->lrc_frags = 0;
     chunk->frags_count = 0;
+    chunk->decode_output = 0;
+    chunk->decode_output_len = 0;
+    chunk->decode_output_used = false;
 }
 
 void
@@ -646,7 +649,38 @@ _nb_decode(struct NB_Coder_Chunk* chunk)
 
     nb_bufs_truncate(&chunk->data, decrypted_size);
 
-    if (chunk->compress_type[0]) {
+    // PERF PROTOTYPE (RHSTOR-9608): uncompress straight into the buffer that JS lent.
+    // This saves the malloc of the plaintext and the new external Buffer for it.
+    // The decrypt above still allocates its own temporary buffer.
+    // Any chunk that does not match all the conditions uses the stock path below.
+    // The JS side of these conditions is can_use() in src/util/decode_output_pool.js.
+    const bool use_decode_output =
+        chunk->decode_output &&
+        chunk->decode_output_len >= chunk->size &&
+        evp_cipher &&
+        chunk->compress_type[0] &&
+        strcmp(chunk->compress_type, "snappy") == 0 &&
+        chunk->data_frags == 1 &&
+        chunk->parity_frags == 0 &&
+        chunk->lrc_frags == 0;
+
+    if (use_decode_output) {
+        if (nb_snappy_uncompress_into(
+                &chunk->data,
+                chunk->decode_output,
+                chunk->decode_output_len,
+                chunk->size,
+                &chunk->errors)) {
+            return;
+        }
+        // Free the decrypted (still compressed) data, and point chunk->data to the JS buffer.
+        // "shared" means that nb_bufs_free() will not free it. The checks below (size and
+        // digest) then work on the plaintext as usual.
+        nb_bufs_free(&chunk->data);
+        nb_bufs_init(&chunk->data);
+        nb_bufs_push_shared(&chunk->data, chunk->decode_output, chunk->size);
+        chunk->decode_output_used = true;
+    } else if (chunk->compress_type[0]) {
         if (strcmp(chunk->compress_type, "snappy") == 0) {
             nb_snappy_uncompress(&chunk->data, &chunk->errors);
         } else if (strcmp(chunk->compress_type, "zlib") == 0) {
@@ -669,6 +703,8 @@ _nb_decode(struct NB_Coder_Chunk* chunk)
     if (evp_md) {
         if (!_nb_digest_match(evp_md, &chunk->data, &chunk->digest)) {
             nb_chunk_error(chunk, "Chunk Decoder: chunk digest mismatch %s", chunk->digest_type);
+            // the error above fails the decode, so decode_output has no valid result
+            chunk->decode_output_used = false;
         }
     }
 }
